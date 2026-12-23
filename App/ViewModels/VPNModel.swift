@@ -47,6 +47,7 @@ final class VPNModel {
     var switching = false
     var disconnectingForOptimization = false
     var measuring = false
+    @ObservationIgnored var discoveringPoPs = false
     var testingNodeIDs = Set<String>()
     var verifiedRuntime: ActiveTunnelState?
     var isConnectionTaskActive = false

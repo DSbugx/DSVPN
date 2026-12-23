@@ -58,21 +58,24 @@ struct CachedNodeChoice: Equatable, Sendable {
                     return 0
                 }
             }()
+            func adjustedMs(_ base: Int) -> Int {
+                guard base != Int.max else { return Int.max }
+                let (sum, overflow) = base.addingReportingOverflow(geoAdj)
+                if overflow { return geoAdj >= 0 ? Int.max : 1 }
+                return max(1, sum)
+            }
             if let live = measurements[ep.id]?.latencyMS {
                 if live < 0 {
                     failed.append(ep)
                 } else if live > 0 {
-                    let eff = live == Int.max ? Int.max : max(1, live + geoAdj)
-                    healthy.append((idx, ep, isExcluded, isPreferred, eff))
+                    healthy.append((idx, ep, isExcluded, isPreferred, adjustedMs(live)))
                 } else {
                     let med = res.median.flatMap { $0 > 0 ? Int($0) : nil } ?? Int.max
-                    let eff = med == Int.max ? Int.max : max(1, med + geoAdj)
-                    healthy.append((idx, ep, isExcluded, isPreferred, eff))
+                    healthy.append((idx, ep, isExcluded, isPreferred, adjustedMs(med)))
                 }
             } else {
                 let med = res.median.flatMap { $0 > 0 ? Int($0) : nil } ?? Int.max
-                let eff = med == Int.max ? Int.max : max(1, med + geoAdj)
-                healthy.append((idx, ep, isExcluded, isPreferred, eff))
+                healthy.append((idx, ep, isExcluded, isPreferred, adjustedMs(med)))
             }
         }
         healthy.sort { lhs, rhs in

@@ -277,7 +277,14 @@ struct SettingsView: View {
                 selectedCodes: mode == .preferred ? model.settings.preferredPoPCodes : model.settings.excludedPoPCodes,
                 oppositeCodes: mode == .preferred ? model.settings.excludedPoPCodes : model.settings.preferredPoPCodes,
                 discoveredCodes: discoveredPoPCodes(from: summaries),
-                latencySummaries: summaries
+                latencySummaries: summaries,
+                onRefresh: { onTick in
+                    let diskBaseline = loadDiskPoPBaseline()
+                    return await model.discoverPoPs { done, total in
+                        let fresh = mergeLiveMeasurements(into: diskBaseline)
+                        onTick(done, total, fresh, discoveredPoPCodes(from: fresh))
+                    }
+                }
             ) { updated in
                 let sanitized = UserSettings.PoPCatalog.sanitizeExcludedPoPs(updated)
                 let updatedSet = Set(sanitized)
@@ -293,6 +300,7 @@ struct SettingsView: View {
                 guard value != model.settings else { return }
                 do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
             }
+            .id(mode.id)
         }
         .task(id: "\(model.connected)-\(scenePhase == .active)") {
             guard model.connected else {
@@ -882,10 +890,15 @@ struct SettingsView: View {
                 Text(t("AWG 伪装首包"))
                     .font(.body.weight(.medium))
                     .foregroundStyle(Color(.label))
-                if model.active {
+                if awgI1NeedsReconnect {
                     Text(t("重新连接后生效"))
                         .font(.caption)
                         .foregroundStyle(Color.orange)
+                        .lineLimit(1)
+                } else if model.active, let running = model.runningSettings {
+                    Text(t(running.tunnelProtocol == .awg ? "已生效" : "仅 AWG 协议生效"))
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
                         .lineLimit(1)
                 }
             }
@@ -995,19 +1008,26 @@ struct SettingsView: View {
         return joined
     }
 
+    private var awgI1NeedsReconnect: Bool {
+        guard model.active, let running = model.runningSettings else { return false }
+        return running.tunnelProtocol == .awg && model.settings.awgI1Preset != running.awgI1Preset
+    }
+
     private var excludedPoPSummaryText: String {
         let codes = model.settings.excludedPoPCodes
         guard !codes.isEmpty else { return t("未设置") }
-        let preview = codes.prefix(3).joined(separator: ", ")
-        let suffix = codes.count > 3 ? "…" : ""
-        return "\(t("已排除")) \(codes.count) · \(preview)\(suffix)"
+        let names = codes.prefix(3).map { t(LocalizedText(UserSettings.PoPCatalog.cityName(for: $0))) }
+        let joined = names.joined(separator: "、")
+        if codes.count > 3 {
+            return "\(joined) \(t("等")) \(codes.count) \(t("个"))"
+        }
+        return joined
     }
 
-    private var poPLatencySummaries: [String: UserSettings.PoPLatencySummary] {
+    private struct PoPBaselineBucket {
         var bestByCode: [String: Int] = [:]
         var endpointsByCode: [String: Set<String>] = [:]
-
-        func record(colo rawColo: String?, latencyMS: Int?, endpointID: String) {
+        mutating func record(colo rawColo: String?, latencyMS: Int?, endpointID: String) {
             guard let raw = rawColo?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
                   raw.count == 3,
                   let ms = latencyMS, ms > 0 else { return }
@@ -1018,13 +1038,32 @@ struct SettingsView: View {
                 bestByCode[raw] = ms
             }
         }
+        func summarize() -> [String: UserSettings.PoPLatencySummary] {
+            var out: [String: UserSettings.PoPLatencySummary] = [:]
+            for (code, minMs) in bestByCode {
+                out[code] = UserSettings.PoPLatencySummary(
+                    code: code,
+                    minLatencyMS: minMs,
+                    nodeCount: max(1, endpointsByCode[code]?.count ?? 1)
+                )
+            }
+            return out
+        }
+    }
 
+    private func loadDiskPoPBaseline() -> PoPBaselineBucket {
+        var bucket = PoPBaselineBucket()
         var caches: [NodeCache] = []
-        if let activeCache = model.cache { caches.append(activeCache) }
+        var loadedKinds = Set<WARPProtocol>()
+        if let activeCache = model.cache {
+            caches.append(activeCache)
+            loadedKinds.insert(activeCache.kind)
+        }
         let store = NodeCacheStore()
-        for kind in [WARPProtocol.wg, WARPProtocol.awg] {
+        for kind in [WARPProtocol.wg, WARPProtocol.awg] where !loadedKinds.contains(kind) {
             if let loaded = try? store.load(for: model.settings.forProtocol(kind)) {
                 caches.append(loaded)
+                loadedKinds.insert(kind)
             }
         }
         let measStore = NodeMeasurementStore()
@@ -1034,22 +1073,22 @@ struct SettingsView: View {
                 let live = model.measurements[res.endpoint.id] ?? savedMeas[res.endpoint.id]
                 let colo = (live?.exitColo?.isEmpty == false ? live?.exitColo : res.normalizedColo)
                 let ms = (live?.latencyMS ?? 0) > 0 ? live?.latencyMS : res.median.map(Int.init)
-                record(colo: colo, latencyMS: ms, endpointID: res.endpoint.id)
+                bucket.record(colo: colo, latencyMS: ms, endpointID: res.endpoint.id)
             }
         }
-        for (epID, m) in model.measurements where (m.latencyMS ?? 0) > 0 {
-            record(colo: m.exitColo, latencyMS: m.latencyMS, endpointID: epID)
-        }
+        return bucket
+    }
 
-        var out: [String: UserSettings.PoPLatencySummary] = [:]
-        for (code, minMs) in bestByCode {
-            out[code] = UserSettings.PoPLatencySummary(
-                code: code,
-                minLatencyMS: minMs,
-                nodeCount: max(1, endpointsByCode[code]?.count ?? 1)
-            )
+    private func mergeLiveMeasurements(into baseline: PoPBaselineBucket) -> [String: UserSettings.PoPLatencySummary] {
+        var bucket = baseline
+        for (epID, m) in model.measurements where (m.latencyMS ?? 0) > 0 {
+            bucket.record(colo: m.exitColo, latencyMS: m.latencyMS, endpointID: epID)
         }
-        return out
+        return bucket.summarize()
+    }
+
+    private var poPLatencySummaries: [String: UserSettings.PoPLatencySummary] {
+        mergeLiveMeasurements(into: loadDiskPoPBaseline())
     }
 
     private func discoveredPoPCodes(from summaries: [String: UserSettings.PoPLatencySummary]) -> [String] {

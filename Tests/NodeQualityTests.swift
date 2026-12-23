@@ -199,4 +199,100 @@ final class NodeQualityTests: XCTestCase {
         let top = ProbeResult.selectDiverseTop([sin, sjc, lax], limit: 3, preference: .asia, preferredPoPs: ["SJC"], excludedPoPs: [])
         XCTAssertEqual(top.first?.normalizedColo, "SJC")
     }
+
+    func testSelectDiverseTopSpreadsExitPoPAndExitIPWhileKeepingFastestFirst() {
+        func makeNode(_ entry: String, _ ms: Int32, _ colo: String, _ exitIP: String) -> ProbeResult {
+            var r = ProbeResult(endpoint: WARPEndpoint(host: entry, port: 2408, kind: .wg),
+                samples: [ms, ms], testedAt: now, qualityVersion: 4)
+            r.exitColo = colo
+            r.exitIP = exitIP
+            return r
+        }
+        let candidates = [
+            makeNode("8.35.211.10", 80, "SIN", "104.28.199.204"),
+            makeNode("8.39.214.10", 90, "SIN", "104.28.199.204"), // duplicate exitIP
+            makeNode("8.39.125.10", 95, "SIN", "104.28.199.205"), // distinct exitIP, 2nd SIN
+            makeNode("8.6.112.10", 100, "SIN", "104.28.199.206"), // 3rd SIN -> capped at 2 in Pass 1
+            makeNode("162.159.192.10", 110, "NRT", "104.28.200.10"),
+            makeNode("162.159.193.10", 120, "HKG", "104.28.201.10"),
+            makeNode("188.114.96.10", 150, "SJC", "104.28.231.10"),
+            makeNode("188.114.97.10", 160, "LAX", "104.28.231.11"),
+        ]
+        let top6 = ProbeResult.selectDiverseTop(candidates, limit: 6, preference: .asia)
+        XCTAssertEqual(top6.count, 6)
+        // WG01 is always the globally fastest node.
+        XCTAssertEqual(top6.first?.endpoint.host, "8.35.211.10")
+        // Distinct exit IPs and per-PoP cap (<= 2 for medium/limit=6).
+        XCTAssertEqual(Set(top6.compactMap(\.normalizedExitIP)).count, 6)
+        let sinCount = top6.filter { $0.normalizedColo == "SIN" }.count
+        XCTAssertEqual(sinCount, 2)
+        // The duplicate-exitIP SIN node (8.39.214.10) is skipped in favor of distinct exitIP SIN (8.39.125.10).
+        XCTAssertTrue(top6.contains { $0.endpoint.host == "8.39.125.10" })
+        XCTAssertFalse(top6.contains { $0.endpoint.host == "8.39.214.10" })
+    }
+
+    func testSelectDiverseTopRespectsSinglePreferredPoPWithoutDilution() {
+        func makeNode(_ entry: String, _ ms: Int32, _ colo: String, _ exitIP: String) -> ProbeResult {
+            var r = ProbeResult(endpoint: WARPEndpoint(host: entry, port: 2408, kind: .wg),
+                samples: [ms, ms], testedAt: now, qualityVersion: 4)
+            r.exitColo = colo
+            r.exitIP = exitIP
+            return r
+        }
+        let candidates = [
+            makeNode("8.35.211.10", 85, "SIN", "104.28.199.201"),
+            makeNode("8.39.214.10", 95, "SIN", "104.28.199.202"),
+            makeNode("8.39.125.10", 105, "SIN", "104.28.199.203"),
+            makeNode("162.159.192.10", 115, "NRT", "104.28.200.10"),
+            makeNode("162.159.193.10", 125, "LAX", "104.28.231.10"),
+        ]
+        let top4 = ProbeResult.selectDiverseTop(candidates, limit: 4, preference: .asia, preferredPoPs: ["SIN"])
+        XCTAssertEqual(top4.count, 4)
+        // All 3 SIN nodes must be retained ahead of non-preferred PoPs when user explicitly picked only SIN.
+        XCTAssertEqual(top4.filter { $0.normalizedColo == "SIN" }.count, 3)
+        XCTAssertEqual(top4.first?.normalizedColo, "SIN")
+    }
+
+    func testSelectDiverseTopBackfillsGracefullyWhenExitIPRepeatsAndStrengthPoolScales() {
+        XCTAssertEqual(UserSettings.Strength.allCases.map(\.verificationPoolSize), [5, 9, 14])
+        func makeNode(_ entry: String, _ ms: Int32, _ colo: String?, _ exitIP: String?) -> ProbeResult {
+            var r = ProbeResult(endpoint: WARPEndpoint(host: entry, port: 2408, kind: .wg),
+                samples: [ms, ms], testedAt: now, qualityVersion: 4)
+            r.exitColo = colo
+            r.exitIP = exitIP
+            return r
+        }
+        // All 4 nodes share the exact same exitIP and colo, plus 2 nodes with nil exit metadata.
+        let candidates = [
+            makeNode("8.35.211.10", 80, "SIN", "104.28.199.204"),
+            makeNode("8.39.214.10", 90, "SIN", "104.28.199.204"),
+            makeNode("8.39.125.10", 100, "SIN", "104.28.199.204"),
+            makeNode("8.6.112.10", 110, "SIN", "104.28.199.204"),
+            makeNode("162.159.192.10", 120, nil, nil),
+            makeNode("162.159.193.10", 130, nil, nil),
+        ]
+        let top6 = ProbeResult.selectDiverseTop(candidates, limit: 6, preference: .asia)
+        XCTAssertEqual(top6.count, 6)
+        XCTAssertEqual(Set(top6.map(\.endpoint.subnetDiversityKey)).count, 6)
+    }
+
+    func testPoPDiscoveryCandidatesCoverAllSubnetsWithoutDuplicates() {
+        let ipv4 = EndpointCatalog.poPDiscoveryCandidates(kind: .awg, family: .ipv4)
+        XCTAssertEqual(ipv4.count, EndpointCatalog.wireguardNetworks.count * 2)
+        XCTAssertEqual(Set(ipv4.map(\.id)).count, ipv4.count)
+        XCTAssertEqual(Set(ipv4.map(\.subnetDiversityKey)).count, EndpointCatalog.wireguardNetworks.count)
+        XCTAssertTrue(ipv4.allSatisfy { EndpointCatalog.allowed($0, kind: .awg, family: .ipv4) })
+
+        let ipv6 = EndpointCatalog.poPDiscoveryCandidates(kind: .wg, family: .ipv6)
+        XCTAssertEqual(ipv6.count, 18)
+        XCTAssertEqual(Set(ipv6.map(\.id)).count, 18)
+        XCTAssertTrue(ipv6.allSatisfy { EndpointCatalog.allowed($0, kind: .wg, family: .ipv6) })
+    }
+
+    func testPoPCatalogCityNameMapsKnownAndFallsBackForUnknown() {
+        XCTAssertEqual(UserSettings.PoPCatalog.cityName(for: "AMS"), "阿姆斯特丹")
+        XCTAssertEqual(UserSettings.PoPCatalog.cityName(for: "LAX"), "洛杉矶")
+        XCTAssertEqual(UserSettings.PoPCatalog.cityName(for: "sin"), "新加坡")
+        XCTAssertEqual(UserSettings.PoPCatalog.cityName(for: "ZZZ"), "ZZZ")
+    }
 }

@@ -64,8 +64,13 @@ actor OptimizationJournal {
                 value.completed.append(result)
             }
             if let limit = maxCompleted, limit > 0, value.completed.count > limit {
-                value.completed.sort(by: isBetter)
-                value.completed = Array(value.completed.prefix(limit))
+                value.completed = ProbeResult.selectDiverseTop(
+                    value.completed,
+                    limit: limit,
+                    preference: preference,
+                    preferredPoPs: preferredPoPs,
+                    excludedPoPs: excludedPoPs
+                )
             }
         }
         if let target = endpoint ?? result?.endpoint {

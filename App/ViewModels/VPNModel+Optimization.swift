@@ -611,7 +611,13 @@ extension VPNModel {
             guard !connected else { return }
             results[result.endpoint.id] = result
             let cap = effectiveSettings.strength.cacheSize
-            let ranked = Array(results.values.filter { $0.endpoint.kind == kind }.sorted(by: ProbeResult.isBetter).prefix(cap))
+            let ranked = ProbeResult.selectDiverseTop(
+                Array(results.values.filter { $0.endpoint.kind == kind }),
+                limit: cap,
+                preference: effectiveSettings.popPreference,
+                preferredPoPs: effectiveSettings.preferredPoPCodes,
+                excludedPoPs: effectiveSettings.excludedPoPCodes
+            )
             endpoints = ranked.map(\.endpoint)
             // Fast-First: unlock in-memory connection immediately once the first verified node is ready,
             // without exceeding the final cacheSize cap so node count never inflates then drops.
@@ -888,8 +894,7 @@ extension VPNModel {
             scanning = false
             endBackgroundExecution()
             preparationTask = nil
-            let willAutoConnect = errorMessage == nil && cacheIsFresh
-                && (pendingAutoConnect == ticket || settings.autoConnectAfterOptimization)
+            let willAutoConnect = errorMessage == nil && cacheIsFresh && pendingAutoConnect == ticket
             if errorMessage == nil && cacheIsFresh {
                 Task { @MainActor [weak self] in
                     await self?.connectAfterOptimizationIfReady()
@@ -897,8 +902,16 @@ extension VPNModel {
             } else {
                 pendingAutoConnect = nil
             }
+            let fallbackSecondary: WARPProtocol? = deferredSecondaryProtocol ?? {
+                guard failedProtocols.count == 1,
+                      validKinds.count == 1,
+                      let failed = failedProtocols.first,
+                      failed != validKinds[0],
+                      (try? accounts.load(validKinds[0]))?.isRegistered == true else { return nil }
+                return failed
+            }()
             if !willAutoConnect,
-               let secondary = deferredSecondaryProtocol,
+               let secondary = fallbackSecondary,
                !connected,
                !busy,
                generation == ticket,
@@ -952,7 +965,13 @@ extension VPNModel {
             if selected.kind != kind { selected = WARPEndpoint.placeholder(for: settings) }
             results[result.endpoint.id] = result
             let cap = effectiveSettings.strength.cacheSize
-            let ranked = Array(results.values.filter { $0.endpoint.kind == kind }.sorted(by: ProbeResult.isBetter).prefix(cap))
+            let ranked = ProbeResult.selectDiverseTop(
+                Array(results.values.filter { $0.endpoint.kind == kind }),
+                limit: cap,
+                preference: effectiveSettings.popPreference,
+                preferredPoPs: effectiveSettings.preferredPoPCodes,
+                excludedPoPs: effectiveSettings.excludedPoPCodes
+            )
             endpoints = ranked.map(\.endpoint)
             if let account = try? accounts.load(kind),
                let interim = try? NodeCache(account: account, results: ranked, now: Date(), family: addressFamily, settings: effectiveSettings.forProtocol(kind)) {
@@ -1106,6 +1125,62 @@ extension VPNModel {
         nodeRefreshNotice = notice
         message = notice
         progress = .init(stage: .ready, fraction: 1, title: "连接已就绪", detail: notice)
+    }
+
+    /// Runs lightweight all-subnet PoP discovery for `PoPPickerSheet` without disconnecting VPN or altering `NodeCache`.
+    @MainActor
+    func discoverPoPs(onProgress: @escaping @MainActor (Int, Int) -> Void) async -> String? {
+        guard !scanning && !switching && !measuring && !authorizingVPN && !stoppingConnection && !discoveringPoPs else {
+            return "当前正在优选或切换连接，请稍后再试"
+        }
+        guard status == .disconnected || status == .invalid || connected else {
+            return "当前正在优选或切换连接，请稍后再试"
+        }
+        discoveringPoPs = true
+        defer { discoveringPoPs = false }
+        let preferredKind = effectiveSettings.tunnelProtocol
+        let siblingKind: WARPProtocol = (preferredKind == .awg) ? .wg : .awg
+        let account: WARPAccount? = {
+            if let primary = try? accounts.load(preferredKind), primary.isRegistered { return primary }
+            if let sibling = try? accounts.load(siblingKind), sibling.isRegistered { return sibling }
+            return nil
+        }()
+        guard let account else {
+            return "请先完成一次连接或优选以注册节点身份"
+        }
+        let probeSettings = effectiveSettings.forProtocol(account.kind).connectionSettings
+        let iface = connected ? currentPhysicalInterface : nil
+        Diagnostics.record("pop-discovery started protocol=\(account.kind.rawValue) family=\(probeSettings.addressFamily.rawValue) bound=\(iface ?? "default")", process: "app")
+        let discoveredCount = LockedBox<Int>(0)
+        do {
+            try await EndpointProbe.discoverPoPs(
+                account: account,
+                settings: probeSettings,
+                bindInterface: iface
+            ) { [weak self] done, total, sample in
+                await MainActor.run {
+                    guard let self else { return }
+                    if let (ep, ms, loc) = sample {
+                        discoveredCount.withLock { $0 += 1 }
+                        self.measurements[ep.id] = NodeMeasurement(
+                            latencyMS: ms,
+                            exitCountry: loc.country,
+                            exitColo: loc.colo,
+                            exitIP: loc.ip
+                        )
+                    }
+                    onProgress(done, total)
+                }
+            }
+            Diagnostics.record("pop-discovery completed protocol=\(account.kind.rawValue) samples=\(discoveredCount.get())", process: "app")
+            return nil
+        } catch is CancellationError {
+            Diagnostics.record("pop-discovery cancelled protocol=\(account.kind.rawValue) samples=\(discoveredCount.get())", process: "app")
+            return nil
+        } catch {
+            Diagnostics.record("pop-discovery failed: \(error.localizedDescription)", process: "app")
+            return error.localizedDescription
+        }
     }
 
     func pendingCheckpoint(kind: WARPProtocol, settings: UserSettings) throws -> OptimizationCheckpoint? {

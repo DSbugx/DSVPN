@@ -132,6 +132,9 @@ struct UserSettings: Codable, Equatable, Sendable {
         var candidates: Int { switch self { case .low: return 48; case .medium: return 112; case .high: return 224 } }
         var workers: Int { switch self { case .low: return 6; case .medium: return 8; case .high: return 10 } }
         var desiredResults: Int { switch self { case .low: return 3; case .medium: return 6; case .high: return 10 } }
+        /// Oversampled verification pool size so exit-PoP and exit-IP diversity have real headroom
+        /// before `selectDiverseTop` trims down to `cacheSize` (low: 5->3, medium: 9->6, high: 14->10).
+        var verificationPoolSize: Int { switch self { case .low: return 5; case .medium: return 9; case .high: return 14 } }
         var budgetSeconds: Int { switch self { case .low: return 30; case .medium: return 65; case .high: return 130 } }
         var historyHints: Int { switch self { case .low: return 1; case .medium: return 2; case .high: return 4 } }
         var cacheSize: Int { switch self { case .low: return 3; case .medium: return 6; case .high: return 10 } }

@@ -192,14 +192,30 @@ struct PoPPickerSheet: View {
     let strength: UserSettings.Strength
     let selectedCodes: [String]
     let oppositeCodes: Set<String>
-    let discoveredCodes: [String]
-    let latencySummaries: [String: UserSettings.PoPLatencySummary]
+    let onRefresh: (@MainActor (@escaping @MainActor (Int, Int, [String: UserSettings.PoPLatencySummary], [String]) -> Void) async -> String?)?
     let onCommit: ([String]) -> Void
 
     @State private var selected: Set<String>
+    @State private var summaries: [String: UserSettings.PoPLatencySummary]
+    @State private var liveDiscoveredCodes: [String]
+    @State private var sortedMeasuredPoPs: [UserSettings.PoPLatencySummary]
+    @State private var probing = false
+    @State private var probeCompleted = 0
+    @State private var probeTotal = 18
+    @State private var lastRefreshedAt: Date? = nil
+    @State private var probeError: String? = nil
+    @State private var probeTask: Task<Void, Never>? = nil
+    @State private var activeProbeID: UUID? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
+
+    private static func sortSummaries(_ map: [String: UserSettings.PoPLatencySummary]) -> [UserSettings.PoPLatencySummary] {
+        map.values.sorted { lhs, rhs in
+            if lhs.minLatencyMS != rhs.minLatencyMS { return lhs.minLatencyMS < rhs.minLatencyMS }
+            return lhs.code < rhs.code
+        }
+    }
 
     init(
         mode: Mode,
@@ -209,6 +225,7 @@ struct PoPPickerSheet: View {
         oppositeCodes: [String],
         discoveredCodes: [String],
         latencySummaries: [String: UserSettings.PoPLatencySummary],
+        onRefresh: (@MainActor (@escaping @MainActor (Int, Int, [String: UserSettings.PoPLatencySummary], [String]) -> Void) async -> String?)? = nil,
         onCommit: @escaping ([String]) -> Void
     ) {
         self.mode = mode
@@ -216,10 +233,12 @@ struct PoPPickerSheet: View {
         self.strength = strength
         self.selectedCodes = selectedCodes
         self.oppositeCodes = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(oppositeCodes))
-        self.discoveredCodes = discoveredCodes
-        self.latencySummaries = latencySummaries
+        self.onRefresh = onRefresh
         self.onCommit = onCommit
         _selected = State(initialValue: Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(selectedCodes)))
+        _summaries = State(initialValue: latencySummaries)
+        _liveDiscoveredCodes = State(initialValue: discoveredCodes)
+        _sortedMeasuredPoPs = State(initialValue: Self.sortSummaries(latencySummaries))
     }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: language) }
@@ -228,28 +247,20 @@ struct PoPPickerSheet: View {
         mode == .preferred ? DSTheme.sapphire : Color.orange
     }
 
-    private var sortedMeasuredPoPs: [UserSettings.PoPLatencySummary] {
-        latencySummaries.values.sorted { lhs, rhs in
-            if lhs.minLatencyMS != rhs.minLatencyMS { return lhs.minLatencyMS < rhs.minLatencyMS }
-            return lhs.code < rhs.code
-        }
-    }
-
     private var quickQuota: (preferTop: Int, excludeBottom: Int) {
         UserSettings.PoPCatalog.quickSelectCounts(measuredCount: sortedMeasuredPoPs.count, strength: strength)
     }
 
     private var quickSelectCodes: [String] {
-        let sorted = sortedMeasuredPoPs
         switch mode {
         case .preferred:
             let k = quickQuota.preferTop
             guard k > 0 else { return [] }
-            return sorted.prefix(k).map(\.code)
+            return sortedMeasuredPoPs.prefix(k).map(\.code)
         case .excluded:
             let m = quickQuota.excludeBottom
             guard m > 0 else { return [] }
-            return sorted.suffix(m).reversed().map(\.code)
+            return sortedMeasuredPoPs.suffix(m).reversed().map(\.code)
         }
     }
 
@@ -280,14 +291,74 @@ struct PoPPickerSheet: View {
         return Color.red
     }
 
+    private func sortedItems(for group: UserSettings.PoPGroup) -> [UserSettings.PoPItem] {
+        group.items.enumerated().sorted { lhs, rhs in
+            let lMs = summaries[lhs.element.code]?.minLatencyMS
+            let rMs = summaries[rhs.element.code]?.minLatencyMS
+            switch (lMs, rMs) {
+            case let (l?, r?):
+                if l != r { return l < r }
+                return lhs.offset < rhs.offset
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                return lhs.offset < rhs.offset
+            }
+        }.map(\.element)
+    }
+
+    private func startRefresh() {
+        guard !probing, let onRefresh else { return }
+        DSHaptics.selection()
+        probeError = nil
+        probing = true
+        probeCompleted = 0
+        probeTotal = 18
+        probeTask?.cancel()
+        let runID = UUID()
+        activeProbeID = runID
+        probeTask = Task {
+            let err = await onRefresh { done, total, updatedSummaries, updatedDiscovered in
+                guard !Task.isCancelled, self.activeProbeID == runID else { return }
+                self.probeCompleted = done
+                self.probeTotal = max(1, total)
+                self.summaries = updatedSummaries
+                self.liveDiscoveredCodes = updatedDiscovered
+                self.sortedMeasuredPoPs = Self.sortSummaries(updatedSummaries)
+            }
+            await MainActor.run {
+                guard !Task.isCancelled, self.activeProbeID == runID else { return }
+                self.probing = false
+                self.probeTask = nil
+                self.activeProbeID = nil
+                if let err, !err.isEmpty {
+                    self.probeError = err
+                } else {
+                    self.lastRefreshedAt = Date()
+                    DSHaptics.success()
+                }
+            }
+        }
+    }
+
+    private func stopRefresh() {
+        DSHaptics.selection()
+        activeProbeID = nil
+        probeTask?.cancel()
+        probeTask = nil
+        probing = false
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                quickActionSection
+                heroControlSection
 
-                if !discoveredCodes.isEmpty {
+                if !liveDiscoveredCodes.isEmpty {
                     Section {
-                        ForEach(discoveredCodes, id: \.self) { code in
+                        ForEach(liveDiscoveredCodes, id: \.self) { code in
                             popRow(code: code, city: code)
                         }
                     } header: {
@@ -297,7 +368,7 @@ struct PoPPickerSheet: View {
 
                 ForEach(UserSettings.PoPCatalog.groups) { group in
                     Section {
-                        ForEach(group.items) { item in
+                        ForEach(sortedItems(for: group)) { item in
                             popRow(code: item.code, city: t(LocalizedText(item.cityName)))
                         }
                     } header: {
@@ -305,74 +376,186 @@ struct PoPPickerSheet: View {
                     }
                 }
             }
+            .refreshable {
+                guard !probing, onRefresh != nil else { return }
+                startRefresh()
+                while probing && !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(120))
+                }
+            }
             .navigationTitle(t(mode == .preferred ? "出口地区偏好" : "排除出口节点"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(t("取消")) { dismiss() }
+                    Button(t("取消")) {
+                        stopRefresh()
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(t("完成")) {
+                        stopRefresh()
                         onCommit(selected.sorted())
                         dismiss()
                     }
                     .fontWeight(.semibold)
                 }
             }
+            .onDisappear {
+                activeProbeID = nil
+                probeTask?.cancel()
+                probeTask = nil
+                probing = false
+            }
         }
     }
 
     @ViewBuilder
-    private var quickActionSection: some View {
+    private var heroControlSection: some View {
         let quickTargets = quickSelectCodes
         let canQuickSelect = !quickTargets.isEmpty
+        let progressRatio = probeTotal > 0 ? min(1.0, max(0.06, Double(probeCompleted) / Double(probeTotal))) : 0.06
         Section {
-            HStack(spacing: 10) {
-                Button {
-                    DSHaptics.selection()
-                    selected = Set(quickTargets)
-                } label: {
-                    Label(
-                        quickButtonTitle,
-                        systemImage: mode == .preferred ? "bolt.fill" : "line.3.horizontal.decrease.circle"
-                    )
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(canQuickSelect ? accentColor.opacity(isDark ? 0.22 : 0.14) : Color(.secondarySystemFill))
-                    )
-                    .foregroundStyle(canQuickSelect ? accentColor : Color(.tertiaryLabel))
-                }
-                .buttonStyle(.plain)
-                .disabled(!canQuickSelect)
+            VStack(spacing: 12) {
+                heroStatusHeader
 
-                Button {
-                    DSHaptics.selection()
-                    selected.removeAll()
-                } label: {
-                    Text(t("清空"))
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(.secondarySystemFill)))
-                        .foregroundStyle(selected.isEmpty ? Color(.tertiaryLabel) : Color(.label))
+                if probing {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(accentColor.opacity(isDark ? 0.18 : 0.12))
+                            Capsule()
+                                .fill(accentColor)
+                                .frame(width: max(12, geo.size.width * progressRatio))
+                                .animation(.easeOut(duration: 0.25), value: probeCompleted)
+                        }
+                    }
+                    .frame(height: 3.5)
                 }
-                .buttonStyle(.plain)
-                .disabled(selected.isEmpty)
+
+                SettingsHairlineDivider(leading: 0)
+
+                HStack(spacing: 10) {
+                    Button {
+                        DSHaptics.selection()
+                        selected = Set(quickTargets)
+                    } label: {
+                        Label(
+                            quickButtonTitle,
+                            systemImage: mode == .preferred ? "bolt.fill" : "line.3.horizontal.decrease.circle"
+                        )
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(
+                            Capsule()
+                                .fill(canQuickSelect ? accentColor.opacity(isDark ? 0.22 : 0.13) : Color(.secondarySystemFill))
+                        )
+                        .foregroundStyle(canQuickSelect ? accentColor : Color(.tertiaryLabel))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canQuickSelect)
+
+                    Button {
+                        DSHaptics.selection()
+                        selected.removeAll()
+                    } label: {
+                        Text(t(mode == .preferred ? "清空偏好" : "清空排除"))
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(Capsule().fill(Color(.secondarySystemFill)))
+                            .foregroundStyle(selected.isEmpty ? Color(.tertiaryLabel) : Color(.label))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(selected.isEmpty)
+                }
             }
-            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+            .padding(.vertical, 4)
+            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
         } footer: {
             Text(quickFooterText)
         }
     }
 
     @ViewBuilder
+    private var heroStatusHeader: some View {
+        HStack(spacing: 11) {
+            ZStack {
+                Circle()
+                    .fill((probing ? accentColor : (summaries.isEmpty ? Color(.tertiaryLabel) : DSTheme.emerald)).opacity(isDark ? 0.22 : 0.14))
+                    .frame(width: 30, height: 30)
+                if probing {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accentColor)
+                } else {
+                    Circle()
+                        .fill(summaries.isEmpty ? Color(.tertiaryLabel) : DSTheme.emerald)
+                        .frame(width: 10, height: 10)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(
+                    probing
+                        ? t("正在探测全网段机房")
+                        : (summaries.isEmpty ? t("尚未探测机房") : "\(t("已覆盖")) \(summaries.count) \(t("个机房"))")
+                )
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color(.label))
+
+                if let probeError, !probing {
+                    Text(t(LocalizedText(probeError)))
+                        .font(.caption2)
+                        .foregroundStyle(Color.orange)
+                        .lineLimit(2)
+                } else if probing {
+                    Text("\(t("已发现")) \(summaries.count) \(t("个地区")) · \(t("不断开当前连接")) (\(probeCompleted)/\(probeTotal))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .lineLimit(1)
+                } else {
+                    Text(lastRefreshedAt != nil ? t("刚刚更新 · 不断开当前连接") : t("探测 18 个网段 · 不断开当前连接"))
+                        .font(.caption2)
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if onRefresh != nil {
+                Button {
+                    if probing { stopRefresh() } else { startRefresh() }
+                } label: {
+                    HStack(spacing: 4) {
+                        if !probing {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                        }
+                        Text(t(probing ? "停止" : "刷新"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(probing ? Color(.secondarySystemFill) : accentColor.opacity(isDark ? 0.22 : 0.13))
+                    )
+                    .foregroundStyle(probing ? Color(.label) : accentColor)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    @ViewBuilder
     private func regionHeader(_ group: UserSettings.PoPGroup) -> some View {
-        let groupStats = group.items.compactMap { latencySummaries[$0.code] }
+        let groupStats = group.items.compactMap { summaries[$0.code] }
         let bestMs = groupStats.map(\.minLatencyMS).min()
         let totalNodes = groupStats.reduce(0) { $0 + $1.nodeCount }
         HStack(spacing: 6) {
@@ -380,7 +563,7 @@ struct PoPPickerSheet: View {
             Spacer(minLength: 8)
             if let bestMs, totalNodes > 0 {
                 Text("\(t("最低")) \(bestMs) ms · \(totalNodes) \(t("节点"))")
-                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(latencyTint(bestMs))
                     .textCase(nil)
             } else {
@@ -396,7 +579,8 @@ struct PoPPickerSheet: View {
     private func popRow(code: String, city: String) -> some View {
         let isSelected = selected.contains(code)
         let isOpposite = oppositeCodes.contains(code)
-        let summary = latencySummaries[code]
+        let summary = summaries[code]
+        let isMuted = summary == nil && !isSelected && !isOpposite
         Button {
             DSHaptics.selection()
             if isSelected {
@@ -406,25 +590,31 @@ struct PoPPickerSheet: View {
             }
         } label: {
             HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(city == code ? code : "\(city) · \(code)")
-                        .font(.body)
-                        .foregroundStyle(Color(.label))
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        if let summary {
-                            Text("\(summary.nodeCount) \(t("个节点"))")
-                                .font(.caption2)
+                        Text(city)
+                            .font(.body.weight(summary != nil || isSelected ? .medium : .regular))
+                            .foregroundStyle(isMuted ? Color(.secondaryLabel) : Color(.label))
+                        if city != code {
+                            Text(code)
+                                .font(.caption2.weight(.semibold).monospaced())
                                 .foregroundStyle(Color(.secondaryLabel))
-                        } else {
-                            Text(t("未测到"))
-                                .font(.caption2)
-                                .foregroundStyle(Color(.tertiaryLabel))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(Color(.tertiarySystemFill))
+                                )
                         }
-                        if isOpposite {
-                            Text(t(mode == .preferred ? "已排除" : "已偏好"))
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(mode == .preferred ? Color.orange : DSTheme.sapphire)
-                        }
+                    }
+                    if let summary {
+                        Text("\(summary.nodeCount) \(t("个节点"))")
+                            .font(.caption2)
+                            .foregroundStyle(Color(.secondaryLabel))
+                    } else {
+                        Text(t("暂无实测"))
+                            .font(.caption2)
+                            .foregroundStyle(Color(.tertiaryLabel))
                     }
                 }
                 Spacer(minLength: 8)
@@ -434,12 +624,24 @@ struct PoPPickerSheet: View {
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(tint)
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
+                        .padding(.vertical, 3.5)
                         .background(Capsule().fill(tint.opacity(isDark ? 0.22 : 0.12)))
                 }
+                if isOpposite {
+                    let oppTint = mode == .preferred ? Color.orange : DSTheme.sapphire
+                    Text(t(mode == .preferred ? "已排除" : "已偏好"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(oppTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(oppTint.opacity(isDark ? 0.22 : 0.12)))
+                }
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
                     .foregroundStyle(isSelected ? accentColor : Color(.tertiaryLabel))
             }
+            .padding(.vertical, 2)
+            .opacity(isMuted ? 0.72 : 1.0)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
