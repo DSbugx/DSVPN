@@ -51,8 +51,8 @@ struct PendingProxyDns {
     sent_at: Instant,
     retries: u8,
 }
-const INGEST_CHANNEL_CAP: usize = 1024;
-const MAX_INGEST_QUEUED_BYTES: usize = 2 * 1024 * 1024;
+const INGEST_CHANNEL_CAP: usize = 2048;
+const MAX_INGEST_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 const INTERNAL_DNS_SPORT_BASE: u16 = 61000;
 const INTERNAL_DNS_SPORT_SPAN: u16 = 4096;
 

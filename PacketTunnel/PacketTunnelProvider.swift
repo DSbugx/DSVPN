@@ -2005,6 +2005,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                 self.watchdogStage1RebuiltForStall = false
                                 self.watchdogFailedEndpoints.clear(targetNode.id); self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds()); self.watchdogConsecutiveZeroRxFailovers = 0; self.watchdogLastZeroRxFailoverBootTime = 0
                                 self.finishApplyingSettingsOrSwitching()
+                                self.lastTelemetrySaveUptime = 0
+                                self.lastHealthSnapshotSaveUptime = 0
+                                if let nativeL3 = self.nativeL3 {
+                                    self.recordPeriodicHealthIfNeeded(nativeL3: nativeL3, uiViewerActive: false)
+                                }
                                 Diagnostics.record("control switch_anytls seq=\(seq) node=glados:\(targetNode.tag) ips=\(resolvedIPs.count)", process: "tunnel")
                                 self.writeControlAckIfCurrent(seq: seq, success: true, error: nil)
                             } else {
@@ -3522,6 +3527,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         self.watchdogFailedEndpoints.markFailed(syncedFailed, now: now, excluding: target.id)
                     }
                     let failedSuffix = syncedFailed.isEmpty ? "" : " syncedFailed=\(syncedFailed.count)"
+                    self.lastTelemetrySaveUptime = 0
+                    self.lastHealthSnapshotSaveUptime = 0
+                    if let nativeL3 = self.nativeL3 {
+                        self.recordPeriodicHealthIfNeeded(nativeL3: nativeL3, uiViewerActive: false)
+                    }
                     Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=rust-v4\(failedSuffix)", process: "tunnel")
                     completion(.success(next))
                 case .failure(let error):

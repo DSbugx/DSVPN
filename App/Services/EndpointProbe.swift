@@ -311,7 +311,7 @@ enum EndpointProbe {
             guard total > 0 else { return }
 
             let workers = 10
-            let perProbeTimeout = min(Double(settings.probeTimeout), 2.2)
+            let perProbeTimeout = min(Double(settings.probeTimeout), 3.0)
             var done = 0
             try await withThrowingTaskGroup(of: (WARPEndpoint, Int, ConnectionLocation)?.self) { group in
                 var iterator = targets.makeIterator()
