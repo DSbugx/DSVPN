@@ -134,6 +134,20 @@ enum EndpointCatalog {
                 let suffix = (0..<4).map { _ in String(UInt16.random(in: 1 ... .max), radix: 16) }.joined(separator: ":")
                 add("\(prefixes[i % 2]):0:\(suffix)", wgPorts[i % wgPorts.count])
             }
+        } else if account.origin == .zeroTrust {
+            // Cloudflare Zero Trust device keys are provisioned on dedicated ingress subnets (primarily 162.159.193.0/24
+            // plus any account-issued IPv4 /24); consumer WARP subnets silently drop Zero Trust handshakes.
+            for node in account.endpoints { add(node) }
+            let prefixes = zeroTrustIPv4Prefixes(for: account)
+            let offset = Int.random(in: wgPorts.indices)
+            var octets = Array(1...254).shuffled()
+            if octets.isEmpty { octets = [1] }
+            for i in 0..<(3 * cap) where result.count < cap {
+                let subnet = i % prefixes.count
+                let hostOctet = octets[i % octets.count]
+                let port = wgPorts[(offset + i) % wgPorts.count]
+                add("\(prefixes[subnet]).\(hostOctet)", port)
+            }
         } else {
             for node in account.endpoints { add(node) }
             let seeds = kind == .wg ? ["8.39.214.93:854", "8.39.214.182:854", "8.39.214.178:859", "8.39.125.29:854"]
@@ -150,9 +164,28 @@ enum EndpointCatalog {
         return result
     }
 
+    static func zeroTrustIPv4Prefixes(for account: WARPAccount) -> [String] {
+        var prefixes: [String] = []
+        var seen = Set<String>()
+        for ep in account.endpoints where ep.family == .ipv4 {
+            let octets = ep.host.split(separator: ".")
+            if octets.count == 4 {
+                let prefix = octets.prefix(3).joined(separator: ".")
+                if wireguardNetworks.contains(prefix), seen.insert(prefix).inserted {
+                    prefixes.append(prefix)
+                }
+            }
+        }
+        if seen.insert("162.159.193").inserted {
+            prefixes.append("162.159.193")
+        }
+        return prefixes
+    }
+
     /// Lightweight candidate set covering every Cloudflare WARP `/24` subnet (2 hosts per subnet = 36 IPv4
     /// candidates, or 18 IPv6 candidates) for quick PoP discovery without disrupting active connections.
-    static func poPDiscoveryCandidates(kind: WARPProtocol, family: IPAddressFamily = .ipv4) -> [WARPEndpoint] {
+    /// When `account?.origin == .zeroTrust`, focuses on Zero Trust ingress subnets instead of dead consumer ranges.
+    static func poPDiscoveryCandidates(kind: WARPProtocol, family: IPAddressFamily = .ipv4, account: WARPAccount? = nil) -> [WARPEndpoint] {
         var result: [WARPEndpoint] = []
         var seen = Set<String>()
         func add(_ host: String, _ port: Int) {
@@ -167,6 +200,20 @@ enum EndpointCatalog {
             for i in 0..<18 {
                 let suffix = (0..<4).map { _ in String(UInt16.random(in: 1 ... .max), radix: 16) }.joined(separator: ":")
                 add("\(prefixes[i % 2]):0:\(suffix)", wgPorts[(offset + i) % wgPorts.count])
+            }
+            return result
+        }
+        if let account, account.origin == .zeroTrust {
+            for ep in account.endpoints where ep.family == .ipv4 {
+                add(ep.host, ep.port)
+            }
+            let prefixes = zeroTrustIPv4Prefixes(for: account)
+            let octets = Array(1...254).shuffled()
+            for i in 0..<64 where result.count < 18 {
+                let prefix = prefixes[i % prefixes.count]
+                let octet = octets[i % octets.count]
+                let port = wgPorts[(offset + i) % wgPorts.count]
+                add("\(prefix).\(octet)", port)
             }
             return result
         }

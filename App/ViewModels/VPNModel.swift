@@ -733,6 +733,10 @@ final class VPNModel {
             clearOptimizationCompletionBanner()
             selected = WARPEndpoint.placeholder(for: value)
             cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
+            if accountModeChanged {
+                measurements = [:]
+                nodeLocations = [:]
+            }
         }
         if value.protocolPreference != .glados,
            (changed || old.cacheLifetime != value.cacheLifetime || (preferenceChanged && value.protocolPreference == .auto)) {

@@ -278,7 +278,7 @@ enum EndpointProbe {
     ) async throws {
         try await AppProbeCore.shared.use {
             try Task.checkCancellation()
-            let candidates = EndpointCatalog.poPDiscoveryCandidates(kind: account.kind, family: settings.addressFamily)
+            let candidates = EndpointCatalog.poPDiscoveryCandidates(kind: account.kind, family: settings.addressFamily, account: account)
             let matches = try await FastHandshakeScreener.screen(
                 endpoints: candidates,
                 account: account,
@@ -291,7 +291,7 @@ enum EndpointProbe {
             try Task.checkCancellation()
             let prioritized = WARPEndpoint.prioritizeSubnetDiversity(matches.map(\.endpoint))
             var targets: [WARPEndpoint] = []
-            if settings.addressFamily == .ipv6 {
+            if settings.addressFamily == .ipv6 || account.origin == .zeroTrust {
                 var seenIDs = Set<String>()
                 for ep in prioritized where targets.count < 8 {
                     if seenIDs.insert(ep.id).inserted {

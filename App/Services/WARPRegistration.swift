@@ -23,6 +23,12 @@ struct WARPRegistration: WARPRegistering {
         case revoked(statusCode: Int)
     }
 
+    private enum ErrorContext {
+        case generic
+        case zeroTrust
+        case warpPlusLicense
+    }
+
     private static let baseURL = URL(string: "https://api.cloudflareclient.com/v0a4005/reg")!
     private static let rateLimitLock = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
 
@@ -86,7 +92,9 @@ struct WARPRegistration: WARPRegistering {
         let payload: [String: Any] = [
             "key": account.publicKey,
             "tos": iso.string(from: Date()),
+            "type": "iOS",
             "model": "iOS",
+            "locale": "en_US",
             "name": "DSVPN"
         ]
         let regData = try await request(
@@ -94,7 +102,8 @@ struct WARPRegistration: WARPRegistering {
             method: "POST",
             token: nil,
             payload: payload,
-            extraHeaders: ["CF-Access-Jwt-Assertion": cleanJWT]
+            extraHeaders: ["CF-Access-Jwt-Assertion": cleanJWT],
+            errorContext: .zeroTrust
         )
         account = try await Self.applyAsync(regData, to: account, requireIdentity: true)
         account.state = .enrolling
@@ -121,21 +130,53 @@ struct WARPRegistration: WARPRegistering {
         }
     }
 
+    static func normalizeLicenseKey(_ rawKey: String) -> String {
+        rawKey
+            .replacingOccurrences(of: "—", with: "-")
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "－", with: "-")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .joined()
+    }
+
     /// Registers a dedicated device identity and binds the user's official WARP+ License Key.
     func registerWarpPlus(licenseKey rawKey: String, kind: WARPProtocol = .awg) async throws -> WARPAccount {
-        let license = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let license = Self.normalizeLicenseKey(rawKey)
         guard license.count >= 20, license.count <= 36,
               license.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else {
-            throw WARPError.message("WARP+ 密钥格式无效，请输入官方 26 位密钥（如 XXXXXXXX-XXXXXXXX-XXXXXXXX）。")
+            throw WARPError.message("WARP+ 密钥格式无效，请输入官方 26 位密钥（区分大小写，如 XXXXXXXX-XXXXXXXX-XXXXXXXX）。")
         }
         var account = WARPAccount.make(kind: kind, origin: .warpPlus)
-        let regData = try await request(url: Self.baseURL, method: "POST", token: nil, payload: ["key": account.publicKey])
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let regPayload: [String: Any] = [
+            "key": account.publicKey,
+            "install_id": "",
+            "fcm_token": "",
+            "tos": iso.string(from: Date()),
+            "type": "Android",
+            "model": "iOS",
+            "locale": "en_US"
+        ]
+        let regData = try await request(url: Self.baseURL, method: "POST", token: nil, payload: regPayload)
         account = try await Self.applyAsync(regData, to: account, requireIdentity: true)
         account.state = .enrolling
 
         do {
             let accountURL = Self.baseURL.appendingPathComponent(account.id).appendingPathComponent("account")
-            _ = try await request(url: accountURL, method: "PUT", token: account.token, payload: ["license": license])
+            let bindData = try await request(
+                url: accountURL,
+                method: "PUT",
+                token: account.token,
+                payload: ["license": license],
+                errorContext: .warpPlusLicense
+            )
+            if let root = try? JSONSerialization.jsonObject(with: bindData) as? [String: Any] {
+                let obj = root["result"] as? [String: Any] ?? root
+                let accType = (obj["account_type"] as? String) ?? "unknown"
+                let warpPlus = (obj["warp_plus"] as? Bool) ?? false
+                Diagnostics.record("warp-plus license bound type=\(accType) warp_plus=\(warpPlus)", process: "app")
+            }
 
             let patchData = try await request(
                 url: Self.baseURL.appendingPathComponent(account.id),
@@ -236,7 +277,7 @@ struct WARPRegistration: WARPRegistering {
         if response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 404 {
             return .revoked(statusCode: response.statusCode)
         }
-        try Self.validateStatus(response)
+        try Self.validateStatus(response, data: data, context: .generic)
         guard data.count <= 128 * 1024 else { throw WARPError.message("注册服务响应过大。") }
 
         var updated = try await Self.applyAsync(data, to: account, requireIdentity: false)
@@ -312,7 +353,8 @@ struct WARPRegistration: WARPRegistering {
         method: String,
         token: String?,
         payload: [String: Any]?,
-        extraHeaders: [String: String] = [:]
+        extraHeaders: [String: String] = [:],
+        errorContext: ErrorContext = .generic
     ) async throws -> Data {
         let now = ProcessInfo.processInfo.systemUptime
         let cooldownUntil = Self.rateLimitLock.withLock { $0 }
@@ -327,9 +369,14 @@ struct WARPRegistration: WARPRegistering {
         Diagnostics.record("warp-api \(method) \(pathLabel) started", process: "app")
         let (data, response) = try await executeWithRetry(request, method: method, pathLabel: pathLabel)
         let elapsedMs = max(1, Int((ProcessInfo.processInfo.systemUptime - started) * 1000))
-        Diagnostics.record("warp-api \(method) \(pathLabel) status=\(response.statusCode) elapsed=\(elapsedMs)ms", process: "app")
+        if !(200..<300).contains(response.statusCode),
+           let cfErr = Self.extractCloudflareError(from: data) {
+            Diagnostics.record("warp-api \(method) \(pathLabel) status=\(response.statusCode) elapsed=\(elapsedMs)ms cf_code=\(cfErr.code.map(String.init) ?? "-") cf_msg=\(cfErr.message)", process: "app")
+        } else {
+            Diagnostics.record("warp-api \(method) \(pathLabel) status=\(response.statusCode) elapsed=\(elapsedMs)ms", process: "app")
+        }
 
-        try Self.validateStatus(response)
+        try Self.validateStatus(response, data: data, context: errorContext)
         guard data.count <= 128 * 1024 else { throw WARPError.message("注册服务响应过大。") }
         return data
     }
@@ -348,7 +395,7 @@ struct WARPRegistration: WARPRegistering {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         request.setValue("okhttp/3.12.1", forHTTPHeaderField: "User-Agent")
-        request.setValue("a-6.11-2223", forHTTPHeaderField: "CF-Client-Version")
+        request.setValue("a-6.30-3596", forHTTPHeaderField: "CF-Client-Version")
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         for (k, v) in extraHeaders { request.setValue(v, forHTTPHeaderField: k) }
         return request
@@ -438,9 +485,50 @@ struct WARPRegistration: WARPRegistering {
             || urlError.code == .secureConnectionFailed
     }
 
-    private static func validateStatus(_ response: HTTPURLResponse) throws {
+    private static func extractCloudflareError(from data: Data) -> (code: Int?, message: String)? {
+        guard !data.isEmpty,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let errors = root["errors"] as? [[String: Any]], let first = errors.first {
+            let code = first["code"] as? Int
+            let rawMsg = (first["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if code != nil || !rawMsg.isEmpty {
+                return (code, String(rawMsg.prefix(120)))
+            }
+        }
+        let code = root["code"] as? Int
+        let rawMsg = ((root["message"] as? String) ?? (root["error"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if code != nil || !rawMsg.isEmpty {
+            return (code, String(rawMsg.prefix(120)))
+        }
+        return nil
+    }
+
+    private static func validateStatus(_ response: HTTPURLResponse, data: Data = Data(), context: ErrorContext = .generic) throws {
         guard (200..<300).contains(response.statusCode) else {
+            let cfErr = extractCloudflareError(from: data)
+            let lowerMsg = cfErr?.message.lowercased() ?? ""
+            let codeSuffix = cfErr?.code.map { "，错误码 \($0)" } ?? ""
+
+            if response.statusCode == 400 {
+                if lowerMsg.contains("limit") || lowerMsg.contains("device") || lowerMsg.contains("maximum") || lowerMsg.contains("quota") {
+                    throw WARPError.message("该密钥已达到 5 台设备上限（HTTP 400\(codeSuffix)），请先在官方 1.1.1.1 App 中解绑闲置设备后重试。")
+                }
+                if context == .warpPlusLicense || lowerMsg.contains("license") || lowerMsg.contains("invalid") || lowerMsg.contains("not found") {
+                    let detail = (cfErr?.message.isEmpty == false) ? "（\(cfErr!.message)）" : ""
+                    throw WARPError.message("WARP+ 密钥无效、已失效或已达设备上限（HTTP 400\(codeSuffix)）\(detail)，请核对 26 位密钥大小写后重试。")
+                }
+                if let msg = cfErr?.message, !msg.isEmpty {
+                    throw WARPError.message("Cloudflare 请求被拒绝（HTTP 400\(codeSuffix)：\(msg)）。")
+                }
+                throw WARPError.message("Cloudflare 请求失败（HTTP 400）。请稍后重试。")
+            }
             if response.statusCode == 401 || response.statusCode == 403 {
+                if context == .zeroTrust {
+                    throw WARPError.message("Zero Trust 登录令牌无效或已过期（HTTP \(response.statusCode)\(codeSuffix)），请重新点击「前往 Cloudflare 邮箱登录」获取新令牌。")
+                }
+                if context == .warpPlusLicense {
+                    throw WARPError.message("WARP+ 密钥验证失败或已达 5 台设备上限（HTTP \(response.statusCode)\(codeSuffix)），请检查密钥大小写或清理闲置设备后重试。")
+                }
                 throw WARPError.message("身份验证失败或令牌已过期（HTTP \(response.statusCode)），请重新登录或检查密钥。")
             }
             if response.statusCode == 409 {
@@ -452,6 +540,9 @@ struct WARPRegistration: WARPRegistering {
                 rateLimitLock.withLock { $0 = ProcessInfo.processInfo.systemUptime + clamped }
                 let waitSeconds = max(1, Int(ceil(clamped)))
                 throw WARPError.message("Cloudflare 暂时限制注册频率，请在 \(waitSeconds) 秒后重试。已保存的身份不会丢失。")
+            }
+            if let msg = cfErr?.message, !msg.isEmpty {
+                throw WARPError.message("Cloudflare 请求失败（HTTP \(response.statusCode)\(codeSuffix)：\(msg)）。请稍后重试。")
             }
             throw WARPError.message("Cloudflare 请求失败（HTTP \(response.statusCode)）。请稍后重试。")
         }

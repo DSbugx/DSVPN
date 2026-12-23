@@ -84,7 +84,7 @@ final class WARPRegistrationTests: XCTestCase {
         var methods: [String] = []
         RegistrationURLProtocol.handler = { [self] request in
             methods.append(request.httpMethod!)
-            XCTAssertEqual(request.value(forHTTPHeaderField: "CF-Client-Version"), "a-6.11-2223")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "CF-Client-Version"), "a-6.30-3596")
             if request.httpMethod == "POST" { return (200, try response(kind: .awg)) }
             return (200, try response(kind: .awg, identity: false))
         }
@@ -204,6 +204,68 @@ final class WARPRegistrationTests: XCTestCase {
         let account = try await registrar(maxRetries: 2).ensureRegistered(kind: .wg, existing: nil) { try store.save($0) }
         XCTAssertTrue(account.isRegistered)
         XCTAssertEqual(postCalls, 2)
+    }
+
+    private static func requestBodyData(_ request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let n = stream.read(&buf, maxLength: buf.count)
+            if n > 0 { data.append(buf, count: n) } else { break }
+        }
+        return data
+    }
+
+    func testWarpPlusSendsStandardPayloadNormalizesKeyAndParses400Error() async throws {
+        var sawStandardPostFields = false
+        var sawNormalizedLicense = false
+        var sawDeleteRollback = false
+        RegistrationURLProtocol.handler = { request in
+            let body = Self.requestBodyData(request)
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+            if request.httpMethod == "POST" {
+                sawStandardPostFields = (json["tos"] as? String)?.isEmpty == false
+                    && (json["type"] as? String) == "Android"
+                    && (json["locale"] as? String) == "en_US"
+                return (200, Data(#"{"id":"dev-400","token":"tok-400","config":{"interface":{"addresses":{"v4":"172.16.0.2/32","v6":"2606:4700:110::2/128"}},"peers":[{"public_key":"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=","endpoint":{"v4":"162.159.192.1:2408"}}]}}"#.utf8))
+            }
+            if request.httpMethod == "PUT" {
+                sawNormalizedLicense = (json["license"] as? String) == "AAAAAAAA-BBBBBBBB-CCCCCCCC"
+                return (400, Data(#"{"success":false,"errors":[{"code":4000,"message":"Invalid license"}]}"#.utf8))
+            }
+            if request.httpMethod == "DELETE" {
+                sawDeleteRollback = true
+                return (200, Data("{}".utf8))
+            }
+            return (200, Data("{}".utf8))
+        }
+        do {
+            _ = try await registrar(maxRetries: 0).registerWarpPlus(licenseKey: " AAAAAAAA—BBBBBBBB－CCCCCCCC ", kind: .awg)
+            XCTFail("Expected HTTP 400 failure")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("4000"), "Got: \(error.localizedDescription)")
+            XCTAssertTrue(error.localizedDescription.contains("Invalid license"), "Got: \(error.localizedDescription)")
+        }
+        XCTAssertTrue(sawStandardPostFields)
+        XCTAssertTrue(sawNormalizedLicense)
+        XCTAssertTrue(sawDeleteRollback)
+    }
+
+    func testZeroTrust401SurfacesTokenExpiredMessage() async throws {
+        RegistrationURLProtocol.handler = { _ in
+            (401, Data(#"{"errors":[{"code":1001,"message":"Token expired"}]}"#.utf8))
+        }
+        do {
+            _ = try await registrar(maxRetries: 0).registerZeroTrust(teamName: "myteam", jwtToken: "aaa.bbb.ccc", kind: .awg)
+            XCTFail("Expected HTTP 401 failure")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Zero Trust"), "Got: \(error.localizedDescription)")
+            XCTAssertTrue(error.localizedDescription.contains("1001"), "Got: \(error.localizedDescription)")
+        }
     }
 
     func testCertificateValidationErrorNeverRetries() async throws {

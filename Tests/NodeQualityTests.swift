@@ -333,4 +333,18 @@ final class NodeQualityTests: XCTestCase {
         store.deleteAll()
         XCTAssertTrue(store.load(kind: .wg, family: .ipv4, accountFingerprint: "fp-a", now: now.addingTimeInterval(10)).isEmpty)
     }
+
+    func testZeroTrustCandidatesAndPoPDiscoveryStayOnDedicatedSubnets() {
+        var zt = WARPAccount.make(kind: .wg, origin: .zeroTrust)
+        zt.endpoints = [WARPEndpoint(host: "162.159.193.10", port: 2408, kind: .wg)]
+        let candidates = EndpointCatalog.candidates(account: zt, family: .ipv4, strength: .medium)
+        XCTAssertEqual(candidates.count, UserSettings.Strength.medium.candidates)
+        XCTAssertTrue(candidates.allSatisfy { $0.host.hasPrefix("162.159.193.") })
+        XCTAssertEqual(Set(candidates.map(\.port)), Set(EndpointCatalog.wgPorts))
+
+        let discovery = EndpointCatalog.poPDiscoveryCandidates(kind: .awg, family: .ipv4, account: zt.cloned(for: .awg))
+        XCTAssertEqual(discovery.count, 18)
+        XCTAssertEqual(Set(discovery.map(\.id)).count, 18)
+        XCTAssertTrue(discovery.allSatisfy { $0.host.hasPrefix("162.159.193.") })
+    }
 }

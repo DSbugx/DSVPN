@@ -1060,23 +1060,40 @@ struct SettingsView: View {
 
     private func loadDiskPoPBaseline() -> PoPBaselineBucket {
         var bucket = PoPBaselineBucket()
+        let accountsStore = KeychainAccountStore.forSettings(model.effectiveSettings)
+        var expectedFPByKind: [WARPProtocol: String] = [:]
+        for kind in [WARPProtocol.wg, WARPProtocol.awg] {
+            if let fp = (try? accountsStore.load(kind))?.fingerprint, !fp.isEmpty {
+                expectedFPByKind[kind] = fp
+            }
+        }
+        if model.settings.accountMode == .personal,
+           let personal = model.personalAccount, personal.isRegistered {
+            for kind in [WARPProtocol.wg, WARPProtocol.awg] where expectedFPByKind[kind] == nil {
+                let fp = personal.cloned(for: kind).fingerprint
+                if !fp.isEmpty { expectedFPByKind[kind] = fp }
+            }
+        }
+        func cacheMatchesActiveAccount(_ cache: NodeCache) -> Bool {
+            guard let expected = expectedFPByKind[cache.kind], !expected.isEmpty else { return false }
+            return cache.accountFingerprint == expected
+        }
         var caches: [NodeCache] = []
         var loadedKinds = Set<WARPProtocol>()
-        if let activeCache = model.cache {
+        if let activeCache = model.cache, cacheMatchesActiveAccount(activeCache) {
             caches.append(activeCache)
             loadedKinds.insert(activeCache.kind)
         }
         let store = NodeCacheStore()
         for kind in [WARPProtocol.wg, WARPProtocol.awg] where !loadedKinds.contains(kind) {
-            if let loaded = try? store.load(for: model.settings.forProtocol(kind)) {
+            if let loaded = try? store.load(for: model.settings.forProtocol(kind)),
+               cacheMatchesActiveAccount(loaded) {
                 caches.append(loaded)
                 loadedKinds.insert(kind)
             }
         }
         let measStore = NodeMeasurementStore()
-        var fingerprintsByKind: [WARPProtocol: String] = [:]
         for cache in caches {
-            fingerprintsByKind[cache.kind] = cache.accountFingerprint
             let savedMeas = measStore.load(for: cache)
             for res in cache.results {
                 let live = model.measurements[res.endpoint.id] ?? savedMeas[res.endpoint.id]
@@ -1086,11 +1103,9 @@ struct SettingsView: View {
             }
         }
         let baselineStore = PoPBaselineStore()
-        let accountsStore = KeychainAccountStore()
         let family = model.settings.addressFamily
         for kind in [WARPProtocol.wg, WARPProtocol.awg] {
-            let fp = fingerprintsByKind[kind] ?? (try? accountsStore.load(kind))?.fingerprint
-            if let fp, !fp.isEmpty {
+            if let fp = expectedFPByKind[kind], !fp.isEmpty {
                 for summary in baselineStore.load(kind: kind, family: family, accountFingerprint: fp).values {
                     bucket.mergeSummary(summary)
                 }

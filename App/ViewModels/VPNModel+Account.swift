@@ -49,7 +49,7 @@ extension VPNModel {
             resumablePreparation = false
             clearOptimizationCompletionBanner()
             completedOptimizationStage = nil
-            cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
+            cache = nil; endpoints = []; results = [:]; measurements = [:]; nodeLocations = [:]; trace = ""; errorMessage = nil
             startPreparation(allowOptimization: foreground)
         }
     }
@@ -74,7 +74,7 @@ extension VPNModel {
             resumablePreparation = false
             clearOptimizationCompletionBanner()
             completedOptimizationStage = nil
-            cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
+            cache = nil; endpoints = []; results = [:]; measurements = [:]; nodeLocations = [:]; trace = ""; errorMessage = nil
             startPreparation(allowOptimization: foreground)
         }
         let label = account.accountLabel.isEmpty ? account.origin.label : account.accountLabel
@@ -170,7 +170,7 @@ extension VPNModel {
                     resumablePreparation = false
                     clearOptimizationCompletionBanner()
                     completedOptimizationStage = nil
-                    cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
+                    cache = nil; endpoints = []; results = [:]; measurements = [:]; nodeLocations = [:]; trace = ""; errorMessage = nil
                     startPreparation(allowOptimization: foreground)
                 }
                 let label = fallback.accountLabel.isEmpty ? fallback.origin.label : fallback.accountLabel
