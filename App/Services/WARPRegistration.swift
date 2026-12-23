@@ -173,8 +173,13 @@ struct WARPRegistration: WARPRegistering {
             )
             if let root = try? JSONSerialization.jsonObject(with: bindData) as? [String: Any] {
                 let obj = root["result"] as? [String: Any] ?? root
-                let accType = (obj["account_type"] as? String) ?? "unknown"
-                let warpPlus = (obj["warp_plus"] as? Bool) ?? false
+                let nested = obj["account"] as? [String: Any]
+                let accType = (obj["account_type"] as? String)
+                    ?? (nested?["account_type"] as? String)
+                    ?? (obj["type"] as? String)
+                    ?? (nested?["type"] as? String)
+                    ?? "unknown"
+                let warpPlus = (obj["warp_plus"] as? Bool) ?? (nested?["warp_plus"] as? Bool) ?? false
                 Diagnostics.record("warp-plus license bound type=\(accType) warp_plus=\(warpPlus)", process: "app")
             }
 

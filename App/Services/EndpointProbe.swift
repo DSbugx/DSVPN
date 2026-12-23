@@ -57,6 +57,9 @@ enum EndpointProbe {
             if verifiedGood >= targetCount && (deadline - now) < oversampleReserveSeconds {
                 break
             }
+            if account.origin == .zeroTrust && !excludedSet.isEmpty && verifiedGood == 0 && state.completed.count >= poolTarget {
+                break
+            }
             var remaining = state.candidates.dropFirst(state.cursor)
             if state.pending.isEmpty && remaining.isEmpty {
                 if !didResetCursorForSupplement,
@@ -138,11 +141,13 @@ enum EndpointProbe {
                     // refilling immediately on completion and cancelling remaining slow tasks as soon as targetCount is met.
                     var queue = state.pending
                     var completedCount = nonExcludedCount(state.completed)
+                    var excludedCount = max(0, state.completed.count - completedCount)
                     var launchedOffset = 0
-                    try await withThrowingTaskGroup(of: Bool.self) { group in
+                    try await withThrowingTaskGroup(of: RetestOutcome.self) { group in
                         func enqueueNext() {
                             let stopForBudget = completedCount >= targetCount && (deadline - now) < oversampleReserveSeconds
-                            guard !queue.isEmpty, completedCount < poolTarget, !stopForBudget, now < deadline else { return }
+                            let stopZeroTrustAllExcluded = account.origin == .zeroTrust && !excludedSet.isEmpty && completedCount == 0 && excludedCount >= poolTarget
+                            guard !queue.isEmpty, completedCount < poolTarget, !stopForBudget, !stopZeroTrustAllExcluded, now < deadline else { return }
                             let endpoint = queue.removeFirst()
                             probedIDs.insert(endpoint.id)
                             let slotIndex = completedCount + launchedOffset
@@ -165,7 +170,7 @@ enum EndpointProbe {
                                         excludedPoPs: settings.excludedPoPCodes
                                     )
                                     Diagnostics.record("trace \(endpoint.id) bridge start failed: \(error.localizedDescription)", process: "probe")
-                                    return false
+                                    return .failed
                                 }
                                 defer { bridge.close() }
                                 let session = NodeQualityProbeSession(port: port)
@@ -189,9 +194,20 @@ enum EndpointProbe {
                             enqueueNext()
                         }
 
-                        while let passed = try await group.next() {
-                            if passed {
+                        while let outcome = try await group.next() {
+                            switch outcome {
+                            case .accepted:
                                 completedCount += 1
+                            case .excluded:
+                                excludedCount += 1
+                            case .failed:
+                                break
+                            }
+                            let stopZeroTrustAllExcluded = account.origin == .zeroTrust && !excludedSet.isEmpty && completedCount == 0 && excludedCount >= poolTarget
+                            if stopZeroTrustAllExcluded {
+                                Diagnostics.record("selection early-stop zeroTrust all-excluded=\(excludedCount) pool=\(poolTarget)", process: "probe")
+                                group.cancelAll()
+                                break
                             }
                             if completedCount >= poolTarget || (completedCount >= targetCount && (deadline - now) < oversampleReserveSeconds) {
                                 group.cancelAll()
@@ -220,9 +236,15 @@ enum EndpointProbe {
         return state.completed
     }
 
+    private enum RetestOutcome: Sendable {
+        case accepted
+        case excluded
+        case failed
+    }
+
     private static func retest(_ endpoint: WARPEndpoint, bridge: RustWARPProbeBridge, session: NodeQualityProbeSession, settings: UserSettings, deadline: TimeInterval, count: Int,
         targetCount: Int, journal: OptimizationJournal,
-        progress: @Sendable (PreparationUpdate) async -> Void) async throws -> Bool {
+        progress: @Sendable (PreparationUpdate) async -> Void) async throws -> RetestOutcome {
         let tier = settings.strength
         let observedLocation = LockedBox<ConnectionLocation?>(nil)
         let verifiedResult = try await verify(endpoint: endpoint, tier: tier, configured: Double(settings.probeTimeout), deadline: deadline) { round, timeout in
@@ -264,7 +286,8 @@ enum EndpointProbe {
         }
         Diagnostics.record("trace \(endpoint.id) verified=\(result?.successes.count ?? 0)/\(tier.minimumRounds)\(suffix)", process: "probe")
         if let result, !isExcluded { await progress(.sample(result)) }
-        return result != nil && !isExcluded
+        guard result != nil else { return .failed }
+        return isExcluded ? .excluded : .accepted
     }
 
     /// Quick lightweight PoP discovery across all 18 Cloudflare WARP `/24` subnets:

@@ -383,6 +383,34 @@ struct NodeAccountView: View {
                 .padding(.bottom, SettingsBentoMetrics.bottomPadding)
             }
             .scrollIndicators(.hidden)
+            .alert(t("退出专属账号"), isPresented: $showLogoutConfirm) {
+                Button(t("仅本机退出"), role: .destructive) {
+                    let target = accountPendingLogout
+                    accountPendingLogout = nil
+                    runAccountAction { await performLogout(target, revokeRemote: false) }
+                }
+                if let acct = accountPendingLogout ?? model.personalAccount, acct.origin != .imported, !acct.token.isEmpty {
+                    Button(t("退出并注销 Cloudflare 后台设备"), role: .destructive) {
+                        let target = accountPendingLogout
+                        accountPendingLogout = nil
+                        runAccountAction { await performLogout(target, revokeRemote: true) }
+                    }
+                }
+                Button(t("取消"), role: .cancel) {
+                    accountPendingLogout = nil
+                }
+            } message: {
+                if let target = accountPendingLogout,
+                   model.savedPersonalAccounts.count > 1 {
+                    if model.personalAccount?.identityFingerprint == target.identityFingerprint {
+                        Text(t("移除当前账号后将自动切换到其他已保存账号。"))
+                    } else {
+                        Text(t("将从本机已保存账号列表中移除该账号。"))
+                    }
+                } else {
+                    Text(t("退出后将自动切回「自动获取」模式。"))
+                }
+            }
         }
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle(t("节点账号"))
@@ -397,34 +425,6 @@ struct NodeAccountView: View {
         }
         .sheet(isPresented: $showManualImport) {
             ManualCredentialSheet(model: model)
-        }
-        .confirmationDialog(t("退出专属账号"), isPresented: $showLogoutConfirm, titleVisibility: .visible) {
-            Button(t("仅本机退出"), role: .destructive) {
-                let target = accountPendingLogout
-                accountPendingLogout = nil
-                runAccountAction { await performLogout(target, revokeRemote: false) }
-            }
-            if let acct = accountPendingLogout ?? model.personalAccount, acct.origin != .imported, !acct.token.isEmpty {
-                Button(t("退出并注销 Cloudflare 后台设备"), role: .destructive) {
-                    let target = accountPendingLogout
-                    accountPendingLogout = nil
-                    runAccountAction { await performLogout(target, revokeRemote: true) }
-                }
-            }
-            Button(t("取消"), role: .cancel) {
-                accountPendingLogout = nil
-            }
-        } message: {
-            if let target = accountPendingLogout,
-               model.savedPersonalAccounts.count > 1 {
-                if model.personalAccount?.identityFingerprint == target.identityFingerprint {
-                    Text(t("移除当前账号后将自动切换到其他已保存账号。"))
-                } else {
-                    Text(t("将从本机已保存账号列表中移除该账号。"))
-                }
-            } else {
-                Text(t("退出后将自动切回「自动获取」模式。"))
-            }
         }
         .alert(t("账号提示"), isPresented: Binding(get: { statusAlert != nil }, set: { if !$0 { statusAlert = nil } })) {
             Button(t("好")) { statusAlert = nil }
