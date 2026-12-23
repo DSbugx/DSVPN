@@ -496,8 +496,9 @@ struct UserSettings: Codable, Equatable, Sendable {
         if let decodedDNSID = try c.decodeIfPresent(String.self, forKey: .selectedDNSID), !decodedDNSID.isEmpty {
             // Migrate legacy default selection ("quad9" with empty customDNS) to the new Cloudflare Security default
             // so UI state and runtime defaultProxyDoHURL remain strictly aligned.
-            if decodedDNSID == "quad9" && trimmedCustomDNS.isEmpty {
+            if (decodedDNSID == "quad9" && trimmedCustomDNS.isEmpty) || decodedDNSID == "cloudflare" {
                 selectedDNSID = Self.defaultDNSID
+                if decodedDNSID == "cloudflare" { customDNS = "" }
             } else {
                 selectedDNSID = decodedDNSID
             }
@@ -506,8 +507,6 @@ struct UserSettings: Codable, Equatable, Sendable {
             if trimmed.isEmpty || trimmed == "https://security.cloudflare-dns.com/dns-query" {
                 selectedDNSID = Self.defaultDNSID
                 if trimmed == "https://security.cloudflare-dns.com/dns-query" { customDNS = "" }
-            } else if trimmed == "https://cloudflare-dns.com/dns-query" {
-                selectedDNSID = "cloudflare"
             } else if trimmed == "https://dns.adguard-dns.com/dns-query" {
                 selectedDNSID = "adguard"
             } else if trimmed == "https://freedns.controld.com/p2" {

@@ -645,8 +645,7 @@ struct ResolverSettingsView: View {
     }
 
     private static let presets: [Preset] = [
-        Preset(id: UserSettings.defaultDNSID, title: "自动推荐 · Cloudflare 安全", shortTitle: "Cloudflare 安全", subtitle: "极速低延迟 · 恶意域名拦截", icon: "bolt.shield.fill", tint: DSTheme.sapphire, value: ""),
-        Preset(id: "cloudflare", title: "Cloudflare 标准加密", shortTitle: "Cloudflare 标准", subtitle: "cloudflare-dns.com", icon: "bolt.fill", tint: .orange, value: "https://cloudflare-dns.com/dns-query"),
+        Preset(id: UserSettings.defaultDNSID, title: "推荐 · Cloudflare 安全", shortTitle: "Cloudflare 安全", subtitle: "极速低延迟 · 恶意域名拦截", icon: "bolt.shield.fill", tint: DSTheme.sapphire, value: ""),
         Preset(id: "adguard", title: "AdGuard 去广告加密", shortTitle: "AdGuard 去广告", subtitle: "dns.adguard-dns.com", icon: "checkmark.shield.fill", tint: DSTheme.emerald, value: "https://dns.adguard-dns.com/dns-query"),
         Preset(id: "controld", title: "Control D 去广告加密", shortTitle: "Control D 去广告", subtitle: "freedns.controld.com/p2", icon: "shield.lefthalf.filled", tint: .indigo, value: "https://freedns.controld.com/p2"),
         Preset(id: "quad9", title: "Quad9 无日志加密", shortTitle: "Quad9 无日志", subtitle: "瑞士无日志加密解析", icon: "shield.fill", tint: .blue, value: "https://dns.quad9.net/dns-query"),

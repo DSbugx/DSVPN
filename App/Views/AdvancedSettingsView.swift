@@ -15,7 +15,6 @@ struct NetworkAndResolverView: View {
         if model.settings.doNotSetDNS { return t("保留系统 DNS") }
         let selectedID = model.settings.selectedDNSID
         if selectedID == UserSettings.defaultDNSID { return t("自动极速加密 (Cloudflare 安全)") }
-        if selectedID == "cloudflare" { return t("Cloudflare 标准加密") }
         if selectedID == "adguard" { return t("AdGuard 去广告加密") }
         if selectedID == "controld" { return t("Control D 去广告加密") }
         if selectedID == "quad9" { return t("Quad9 无日志加密") }
@@ -25,7 +24,6 @@ struct NetworkAndResolverView: View {
         }
         let trimmed = model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.contains("security.cloudflare-dns.com") { return t("自动极速加密 (Cloudflare 安全)") }
-        if trimmed.contains("cloudflare-dns.com") { return t("Cloudflare 标准加密") }
         if trimmed.contains("adguard") { return t("AdGuard 去广告加密") }
         if trimmed.contains("controld.com") { return t("Control D 去广告加密") }
         if trimmed.contains("quad9") { return t("Quad9 无日志加密") }

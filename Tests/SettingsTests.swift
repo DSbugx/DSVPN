@@ -345,10 +345,15 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(UserSettings.defaultProxyDoHURL, "https://security.cloudflare-dns.com/dns-query")
         XCTAssertEqual(UserSettings.defaultProxyDoHBootstrapIPs, ["1.1.1.2", "1.0.0.2"])
 
-        // Legacy default ("quad9" with empty customDNS) migrates cleanly to the new Cloudflare Security default.
+        // Legacy default ("quad9" with empty customDNS) and removed "cloudflare" preset migrate cleanly to Cloudflare Security.
         let legacyDefaultJSON = Data(#"{"selectedDNSID":"quad9","customDNS":""}"#.utf8)
         let migrated = try JSONDecoder().decode(UserSettings.self, from: legacyDefaultJSON)
         XCTAssertEqual(migrated.selectedDNSID, UserSettings.defaultDNSID)
+
+        let removedCFJSON = Data(#"{"selectedDNSID":"cloudflare","customDNS":"https://cloudflare-dns.com/dns-query"}"#.utf8)
+        let migratedCF = try JSONDecoder().decode(UserSettings.self, from: removedCFJSON)
+        XCTAssertEqual(migratedCF.selectedDNSID, UserSettings.defaultDNSID)
+        XCTAssertEqual(migratedCF.customDNS, "")
 
         // Explicit Quad9 selection is preserved and keeps its own Quad9 bootstrap IPs.
         let explicitQuad9JSON = Data(#"{"selectedDNSID":"quad9","customDNS":"https://dns.quad9.net/dns-query"}"#.utf8)
