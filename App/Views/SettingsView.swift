@@ -49,7 +49,7 @@ struct SettingsView: View {
     @State private var deferredAlertTask: Task<Void, Never>?
     @State private var notificationAuthTask: Task<Void, Never>?
     @State private var notificationAuthToken = UUID()
-    @State private var activePoPPickerMode: PoPPickerSheet.Mode?
+    @State private var showingPoPPolicySheet = false
 
     private var localizedAnyTLSSubscriptionSummary: String {
         let total = model.allGLaDOSNodes.count
@@ -268,14 +268,14 @@ struct SettingsView: View {
         .id(model.settings.language)
         .navigationTitle(t("设置"))
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $activePoPPickerMode) { mode in
+        .sheet(isPresented: $showingPoPPolicySheet) {
             let summaries = poPLatencySummaries
             PoPPickerSheet(
-                mode: mode,
+                initialMode: .preferred,
                 language: model.settings.language,
                 strength: model.settings.strength,
-                selectedCodes: mode == .preferred ? model.settings.preferredPoPCodes : model.settings.excludedPoPCodes,
-                oppositeCodes: mode == .preferred ? model.settings.excludedPoPCodes : model.settings.preferredPoPCodes,
+                preferredCodes: model.settings.preferredPoPCodes,
+                excludedCodes: model.settings.excludedPoPCodes,
                 discoveredCodes: discoveredPoPCodes(from: summaries),
                 latencySummaries: summaries,
                 onRefresh: { onTick in
@@ -285,22 +285,18 @@ struct SettingsView: View {
                         onTick(done, total, fresh, discoveredPoPCodes(from: fresh))
                     }
                 }
-            ) { updated in
-                let sanitized = UserSettings.PoPCatalog.sanitizeExcludedPoPs(updated)
-                let updatedSet = Set(sanitized)
+            ) { updatedPreferred, updatedExcluded in
+                let cleanPreferred = UserSettings.PoPCatalog.sanitizeExcludedPoPs(updatedPreferred)
+                let cleanPreferredSet = Set(cleanPreferred)
+                let cleanExcluded = UserSettings.PoPCatalog.sanitizeExcludedPoPs(updatedExcluded)
+                    .filter { !cleanPreferredSet.contains($0) }
                 var value = model.settings
-                if mode == .preferred {
-                    value.preferredPoPCodes = sanitized
-                    value.popPreference = .latencyOnly
-                    value.excludedPoPCodes.removeAll { updatedSet.contains($0) }
-                } else {
-                    value.excludedPoPCodes = sanitized
-                    value.preferredPoPCodes.removeAll { updatedSet.contains($0) }
-                }
+                value.preferredPoPCodes = cleanPreferred
+                value.excludedPoPCodes = cleanExcluded
+                value.popPreference = .latencyOnly
                 guard value != model.settings else { return }
                 do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
             }
-            .id(mode.id)
         }
         .task(id: "\(model.connected)-\(scenePhase == .active)") {
             guard model.connected else {
@@ -832,15 +828,15 @@ struct SettingsView: View {
     private var cloudflarePoPAndAWGRows: some View {
         Button {
             DSHaptics.selection()
-            activePoPPickerMode = .preferred
+            showingPoPPolicySheet = true
         } label: {
             HStack(spacing: 12) {
                 glassBadge(systemName: "globe.asia.australia.fill", tint: DSTheme.sapphire)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(t("出口地区偏好"))
+                    Text(t("出口地区策略"))
                         .font(.body.weight(.medium))
                         .foregroundStyle(Color(.label))
-                    Text(preferredPoPSummaryText)
+                    Text(popPolicySummaryText)
                         .font(.caption)
                         .foregroundStyle(Color(.secondaryLabel))
                         .lineLimit(1)
@@ -853,34 +849,7 @@ struct SettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(DSTactileButtonStyle())
-        .accessibilityIdentifier("preferredPoPButton")
-
-        hairlineDivider
-
-        Button {
-            DSHaptics.selection()
-            activePoPPickerMode = .excluded
-        } label: {
-            HStack(spacing: 12) {
-                glassBadge(systemName: "mappin.slash", tint: .orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(t("排除出口节点"))
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(Color(.label))
-                    Text(excludedPoPSummaryText)
-                        .font(.caption)
-                        .foregroundStyle(Color(.secondaryLabel))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 10)
-                chevronIcon
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(DSTactileButtonStyle())
-        .accessibilityIdentifier("excludedPoPButton")
+        .accessibilityIdentifier("popPolicyButton")
 
         hairlineDivider
 
@@ -997,15 +966,37 @@ struct SettingsView: View {
         .buttonStyle(DSTactileButtonStyle())
     }
 
-    private var preferredPoPSummaryText: String {
-        let codes = model.settings.preferredPoPCodes
-        guard !codes.isEmpty else { return t("不限地区（按延迟排序）") }
-        let names = codes.prefix(3).map { t(LocalizedText(UserSettings.PoPCatalog.cityName(for: $0))) }
-        let joined = names.joined(separator: "、")
-        if codes.count > 3 {
-            return "\(joined) \(t("等")) \(codes.count) \(t("个"))"
+    private var popPolicySummaryText: String {
+        let preferred = model.settings.preferredPoPCodes
+        let excluded = model.settings.excludedPoPCodes
+        if preferred.isEmpty && excluded.isEmpty {
+            return t("不限地区（按延迟排序）")
         }
-        return joined
+        let separator: String = {
+            switch model.settings.language {
+            case .english: return ", "
+            case .persian: return "، "
+            case .simplifiedChinese, .traditionalChinese: return "、"
+            }
+        }()
+        func formatNames(_ codes: [String]) -> String {
+            let names = codes.prefix(3).map { t(LocalizedText(UserSettings.PoPCatalog.cityName(for: $0))) }
+            let joined = names.joined(separator: separator)
+            guard codes.count > 3 else { return joined }
+            switch model.settings.language {
+            case .english, .persian:
+                return "\(joined) (\(codes.count))"
+            case .simplifiedChinese, .traditionalChinese:
+                return "\(joined) \(t("等")) \(codes.count) \(t("个"))"
+            }
+        }
+        if !preferred.isEmpty && !excluded.isEmpty {
+            return "\(formatNames(preferred)) · \(t("避开")) \(excluded.count) \(t("地"))"
+        }
+        if !preferred.isEmpty {
+            return formatNames(preferred)
+        }
+        return "\(t("避开")) \(formatNames(excluded))"
     }
 
     private var awgI1NeedsReconnect: Bool {
@@ -1013,19 +1004,9 @@ struct SettingsView: View {
         return running.tunnelProtocol == .awg && model.settings.awgI1Preset != running.awgI1Preset
     }
 
-    private var excludedPoPSummaryText: String {
-        let codes = model.settings.excludedPoPCodes
-        guard !codes.isEmpty else { return t("未设置") }
-        let names = codes.prefix(3).map { t(LocalizedText(UserSettings.PoPCatalog.cityName(for: $0))) }
-        let joined = names.joined(separator: "、")
-        if codes.count > 3 {
-            return "\(joined) \(t("等")) \(codes.count) \(t("个"))"
-        }
-        return joined
-    }
-
     private struct PoPBaselineBucket {
         var bestByCode: [String: Int] = [:]
+        var worstByCode: [String: Int] = [:]
         var endpointsByCode: [String: Set<String>] = [:]
         mutating func record(colo rawColo: String?, latencyMS: Int?, endpointID: String) {
             guard let raw = rawColo?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
@@ -1037,6 +1018,11 @@ struct SettingsView: View {
             } else {
                 bestByCode[raw] = ms
             }
+            if let prevMax = worstByCode[raw] {
+                worstByCode[raw] = max(prevMax, ms)
+            } else {
+                worstByCode[raw] = ms
+            }
         }
         func summarize() -> [String: UserSettings.PoPLatencySummary] {
             var out: [String: UserSettings.PoPLatencySummary] = [:]
@@ -1044,6 +1030,7 @@ struct SettingsView: View {
                 out[code] = UserSettings.PoPLatencySummary(
                     code: code,
                     minLatencyMS: minMs,
+                    maxLatencyMS: worstByCode[code] ?? minMs,
                     nodeCount: max(1, endpointsByCode[code]?.count ?? 1)
                 )
             }

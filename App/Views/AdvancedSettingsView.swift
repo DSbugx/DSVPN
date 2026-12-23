@@ -181,21 +181,20 @@ struct NetworkAndResolverView: View {
 }
 
 struct PoPPickerSheet: View {
-    enum Mode: String, Identifiable {
+    enum Mode: String, Identifiable, CaseIterable {
         case preferred
         case excluded
         var id: String { rawValue }
     }
 
-    let mode: Mode
     let language: AppLanguage
     let strength: UserSettings.Strength
-    let selectedCodes: [String]
-    let oppositeCodes: Set<String>
     let onRefresh: (@MainActor (@escaping @MainActor (Int, Int, [String: UserSettings.PoPLatencySummary], [String]) -> Void) async -> String?)?
-    let onCommit: ([String]) -> Void
+    let onCommit: ([String], [String]) -> Void
 
-    @State private var selected: Set<String>
+    @State private var mode: Mode
+    @State private var preferredSet: Set<String>
+    @State private var excludedSet: Set<String>
     @State private var summaries: [String: UserSettings.PoPLatencySummary]
     @State private var liveDiscoveredCodes: [String]
     @State private var sortedMeasuredPoPs: [UserSettings.PoPLatencySummary]
@@ -218,24 +217,25 @@ struct PoPPickerSheet: View {
     }
 
     init(
-        mode: Mode,
+        initialMode: Mode = .preferred,
         language: AppLanguage,
         strength: UserSettings.Strength,
-        selectedCodes: [String],
-        oppositeCodes: [String],
+        preferredCodes: [String],
+        excludedCodes: [String],
         discoveredCodes: [String],
         latencySummaries: [String: UserSettings.PoPLatencySummary],
         onRefresh: (@MainActor (@escaping @MainActor (Int, Int, [String: UserSettings.PoPLatencySummary], [String]) -> Void) async -> String?)? = nil,
-        onCommit: @escaping ([String]) -> Void
+        onCommit: @escaping ([String], [String]) -> Void
     ) {
-        self.mode = mode
         self.language = language
         self.strength = strength
-        self.selectedCodes = selectedCodes
-        self.oppositeCodes = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(oppositeCodes))
         self.onRefresh = onRefresh
         self.onCommit = onCommit
-        _selected = State(initialValue: Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(selectedCodes)))
+        let sanitizedPreferred = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(preferredCodes))
+        let sanitizedExcluded = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(excludedCodes)).subtracting(sanitizedPreferred)
+        _mode = State(initialValue: initialMode)
+        _preferredSet = State(initialValue: sanitizedPreferred)
+        _excludedSet = State(initialValue: sanitizedExcluded)
         _summaries = State(initialValue: latencySummaries)
         _liveDiscoveredCodes = State(initialValue: discoveredCodes)
         _sortedMeasuredPoPs = State(initialValue: Self.sortSummaries(latencySummaries))
@@ -245,6 +245,10 @@ struct PoPPickerSheet: View {
 
     private var accentColor: Color {
         mode == .preferred ? DSTheme.sapphire : Color.orange
+    }
+
+    private var activeSelectionEmpty: Bool {
+        mode == .preferred ? preferredSet.isEmpty : excludedSet.isEmpty
     }
 
     private var quickQuota: (preferTop: Int, excludeBottom: Int) {
@@ -260,7 +264,15 @@ struct PoPPickerSheet: View {
         case .excluded:
             let m = quickQuota.excludeBottom
             guard m > 0 else { return [] }
-            return sortedMeasuredPoPs.suffix(m).reversed().map(\.code)
+            let protected = Set(sortedMeasuredPoPs.prefix(quickQuota.preferTop).map(\.code))
+            return sortedMeasuredPoPs
+                .filter { !protected.contains($0.code) }
+                .sorted { lhs, rhs in
+                    if lhs.maxLatencyMS != rhs.maxLatencyMS { return lhs.maxLatencyMS > rhs.maxLatencyMS }
+                    return lhs.code < rhs.code
+                }
+                .prefix(m)
+                .map(\.code)
         }
     }
 
@@ -291,13 +303,17 @@ struct PoPPickerSheet: View {
         return Color.red
     }
 
+    private func displayLatencyMS(for summary: UserSettings.PoPLatencySummary) -> Int {
+        mode == .preferred ? summary.minLatencyMS : summary.maxLatencyMS
+    }
+
     private func sortedItems(for group: UserSettings.PoPGroup) -> [UserSettings.PoPItem] {
         group.items.enumerated().sorted { lhs, rhs in
-            let lMs = summaries[lhs.element.code]?.minLatencyMS
-            let rMs = summaries[rhs.element.code]?.minLatencyMS
+            let lMs = summaries[lhs.element.code].map { displayLatencyMS(for: $0) }
+            let rMs = summaries[rhs.element.code].map { displayLatencyMS(for: $0) }
             switch (lMs, rMs) {
             case let (l?, r?):
-                if l != r { return l < r }
+                if l != r { return mode == .preferred ? l < r : l > r }
                 return lhs.offset < rhs.offset
             case (_?, nil):
                 return true
@@ -307,6 +323,49 @@ struct PoPPickerSheet: View {
                 return lhs.offset < rhs.offset
             }
         }.map(\.element)
+    }
+
+    private func toggle(code: String) {
+        if mode == .preferred {
+            if preferredSet.contains(code) {
+                DSHaptics.selection()
+                preferredSet.remove(code)
+            } else if preferredSet.count < 24 {
+                DSHaptics.selection()
+                preferredSet.insert(code)
+                excludedSet.remove(code)
+            }
+        } else {
+            if excludedSet.contains(code) {
+                DSHaptics.selection()
+                excludedSet.remove(code)
+            } else if excludedSet.count < 24 {
+                DSHaptics.selection()
+                excludedSet.insert(code)
+                preferredSet.remove(code)
+            }
+        }
+    }
+
+    private func applyQuickSelect(_ targets: [String]) {
+        DSHaptics.selection()
+        let picked = Set(targets)
+        if mode == .preferred {
+            preferredSet = picked
+            excludedSet.subtract(picked)
+        } else {
+            excludedSet = picked
+            preferredSet.subtract(picked)
+        }
+    }
+
+    private func clearCurrentMode() {
+        DSHaptics.selection()
+        if mode == .preferred {
+            preferredSet.removeAll()
+        } else {
+            excludedSet.removeAll()
+        }
     }
 
     private func startRefresh() {
@@ -383,7 +442,7 @@ struct PoPPickerSheet: View {
                     try? await Task.sleep(for: .milliseconds(120))
                 }
             }
-            .navigationTitle(t(mode == .preferred ? "出口地区偏好" : "排除出口节点"))
+            .navigationTitle(t("出口地区策略"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -395,7 +454,11 @@ struct PoPPickerSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(t("完成")) {
                         stopRefresh()
-                        onCommit(selected.sorted())
+                        let cleanPreferred = UserSettings.PoPCatalog.sanitizeExcludedPoPs(preferredSet.sorted())
+                        let cleanPreferredSet = Set(cleanPreferred)
+                        let cleanExcluded = UserSettings.PoPCatalog.sanitizeExcludedPoPs(excludedSet.sorted())
+                            .filter { !cleanPreferredSet.contains($0) }
+                        onCommit(cleanPreferred, cleanExcluded)
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -435,10 +498,11 @@ struct PoPPickerSheet: View {
 
                 SettingsHairlineDivider(leading: 0)
 
+                modeSegmentBar
+
                 HStack(spacing: 10) {
                     Button {
-                        DSHaptics.selection()
-                        selected = Set(quickTargets)
+                        applyQuickSelect(quickTargets)
                     } label: {
                         Label(
                             quickButtonTitle,
@@ -459,8 +523,7 @@ struct PoPPickerSheet: View {
                     .disabled(!canQuickSelect)
 
                     Button {
-                        DSHaptics.selection()
-                        selected.removeAll()
+                        clearCurrentMode()
                     } label: {
                         Text(t(mode == .preferred ? "清空偏好" : "清空排除"))
                             .font(.subheadline.weight(.medium))
@@ -468,10 +531,10 @@ struct PoPPickerSheet: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 9)
                             .background(Capsule().fill(Color(.secondarySystemFill)))
-                            .foregroundStyle(selected.isEmpty ? Color(.tertiaryLabel) : Color(.label))
+                            .foregroundStyle(activeSelectionEmpty ? Color(.tertiaryLabel) : Color(.label))
                     }
                     .buttonStyle(.plain)
-                    .disabled(selected.isEmpty)
+                    .disabled(activeSelectionEmpty)
                 }
             }
             .padding(.vertical, 4)
@@ -479,6 +542,41 @@ struct PoPPickerSheet: View {
         } footer: {
             Text(quickFooterText)
         }
+    }
+
+    @ViewBuilder
+    private var modeSegmentBar: some View {
+        HStack(spacing: 4) {
+            modeSegmentButton(.preferred, title: t("偏好地区"), count: preferredSet.count, tint: DSTheme.sapphire)
+            modeSegmentButton(.excluded, title: t("排除节点"), count: excludedSet.count, tint: Color.orange)
+        }
+        .padding(3)
+        .background(Capsule().fill(Color(.secondarySystemFill)))
+    }
+
+    @ViewBuilder
+    private func modeSegmentButton(_ target: Mode, title: String, count: Int, tint: Color) -> some View {
+        let isActive = mode == target
+        Button {
+            guard mode != target else { return }
+            DSHaptics.selection()
+            withAnimation(.snappy(duration: 0.22)) {
+                mode = target
+            }
+        } label: {
+            Text(count > 0 ? "\(title) · \(count)" : title)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(
+                    Capsule()
+                        .fill(isActive ? tint : Color.clear)
+                )
+                .foregroundStyle(isActive ? Color.white : Color(.secondaryLabel))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(target == .preferred ? "popModePreferred" : "popModeExcluded")
     }
 
     @ViewBuilder
@@ -556,15 +654,17 @@ struct PoPPickerSheet: View {
     @ViewBuilder
     private func regionHeader(_ group: UserSettings.PoPGroup) -> some View {
         let groupStats = group.items.compactMap { summaries[$0.code] }
-        let bestMs = groupStats.map(\.minLatencyMS).min()
+        let headerMs = mode == .preferred
+            ? groupStats.map(\.minLatencyMS).min()
+            : groupStats.map(\.maxLatencyMS).max()
         let totalNodes = groupStats.reduce(0) { $0 + $1.nodeCount }
         HStack(spacing: 6) {
             Text(t(LocalizedText(group.title)))
             Spacer(minLength: 8)
-            if let bestMs, totalNodes > 0 {
-                Text("\(t("最低")) \(bestMs) ms · \(totalNodes) \(t("节点"))")
+            if let headerMs, totalNodes > 0 {
+                Text("\(t(mode == .preferred ? "最低" : "最高")) \(headerMs) ms · \(totalNodes) \(t("节点"))")
                     .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(latencyTint(bestMs))
+                    .foregroundStyle(latencyTint(headerMs))
                     .textCase(nil)
             } else {
                 Text(t("暂无实测"))
@@ -577,17 +677,12 @@ struct PoPPickerSheet: View {
 
     @ViewBuilder
     private func popRow(code: String, city: String) -> some View {
-        let isSelected = selected.contains(code)
-        let isOpposite = oppositeCodes.contains(code)
+        let isSelected = mode == .preferred ? preferredSet.contains(code) : excludedSet.contains(code)
+        let isOpposite = mode == .preferred ? excludedSet.contains(code) : preferredSet.contains(code)
         let summary = summaries[code]
         let isMuted = summary == nil && !isSelected && !isOpposite
         Button {
-            DSHaptics.selection()
-            if isSelected {
-                selected.remove(code)
-            } else if selected.count < 24 {
-                selected.insert(code)
-            }
+            toggle(code: code)
         } label: {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -619,8 +714,9 @@ struct PoPPickerSheet: View {
                 }
                 Spacer(minLength: 8)
                 if let summary {
-                    let tint = latencyTint(summary.minLatencyMS)
-                    Text("\(summary.minLatencyMS) ms")
+                    let ms = displayLatencyMS(for: summary)
+                    let tint = latencyTint(ms)
+                    Text("\(ms) ms")
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(tint)
                         .padding(.horizontal, 8)

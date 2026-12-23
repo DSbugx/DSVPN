@@ -295,4 +295,14 @@ final class NodeQualityTests: XCTestCase {
         XCTAssertEqual(UserSettings.PoPCatalog.cityName(for: "sin"), "新加坡")
         XCTAssertEqual(UserSettings.PoPCatalog.cityName(for: "ZZZ"), "ZZZ")
     }
+
+    func testPoPLatencySummaryTracksMinAndMaxLatency() {
+        let s = UserSettings.PoPLatencySummary(code: "SIN", minLatencyMS: 77, maxLatencyMS: 237, nodeCount: 6)
+        XCTAssertEqual(s.minLatencyMS, 77)
+        XCTAssertEqual(s.maxLatencyMS, 237)
+        let single = UserSettings.PoPLatencySummary(code: "SJC", minLatencyMS: 571, nodeCount: 1)
+        XCTAssertEqual(single.maxLatencyMS, 571)
+        let clamped = UserSettings.PoPLatencySummary(code: "HKG", minLatencyMS: 120, maxLatencyMS: 80, nodeCount: 2)
+        XCTAssertEqual(clamped.maxLatencyMS, 120)
+    }
 }

@@ -434,7 +434,15 @@ struct UserSettings: Codable, Equatable, Sendable {
     struct PoPLatencySummary: Equatable, Sendable {
         let code: String
         let minLatencyMS: Int
+        let maxLatencyMS: Int
         let nodeCount: Int
+
+        init(code: String, minLatencyMS: Int, maxLatencyMS: Int? = nil, nodeCount: Int) {
+            self.code = code
+            self.minLatencyMS = minLatencyMS
+            self.maxLatencyMS = max(minLatencyMS, maxLatencyMS ?? minLatencyMS)
+            self.nodeCount = nodeCount
+        }
     }
 
     var popPreference: PoPPreference = .asia

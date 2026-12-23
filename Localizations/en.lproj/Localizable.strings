@@ -1419,3 +1419,8 @@
 "当前正在优选或切换连接，请稍后再试" = "Optimization or connection switch in progress. Try again shortly.";
 "请先完成一次连接或优选以注册节点身份" = "Connect or optimize once first to register a WARP identity.";
 "仅 AWG 协议生效" = "Applies to AWG protocol only";
+"最高" = "Max";
+"出口地区策略" = "Exit Region Policy";
+"排除节点" = "Excluded";
+"避开" = "Avoid";
+"地" = "PoPs";
