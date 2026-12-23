@@ -50,7 +50,7 @@ final class NodeQualityTests: XCTestCase {
     }
 
     func testSelectDiverseTopSpreadsSubnetsAndBackfillsGracefully() {
-        func makeRes(_ ip: String, _ port: Int, _ ms: Int) -> ProbeResult {
+        func makeRes(_ ip: String, _ port: Int, _ ms: Int32) -> ProbeResult {
             ProbeResult(endpoint: WARPEndpoint(host: ip, port: port, kind: .wg),
                 samples: [ms, ms, ms], testedAt: now, downloadMbps: [20], googleSuccesses: 2, qualityVersion: 2)
         }
@@ -95,7 +95,7 @@ final class NodeQualityTests: XCTestCase {
     }
 
     func testPoPPreferenceSoftExclusionAndFallback() {
-        func makePoP(_ ip: String, _ ms: Int, _ colo: String) -> ProbeResult {
+        func makePoP(_ ip: String, _ ms: Int32, _ colo: String) -> ProbeResult {
             var r = ProbeResult(endpoint: WARPEndpoint(host: ip, port: 2408, kind: .wg),
                 samples: [ms, ms, ms], testedAt: now, downloadMbps: [20], googleSuccesses: 2, qualityVersion: 2)
             r.exitColo = colo
