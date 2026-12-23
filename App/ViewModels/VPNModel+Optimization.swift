@@ -34,6 +34,7 @@ extension VPNModel {
             stored: "auto",
             measurements: measurements,
             preference: settings.popPreference,
+            preferredPoPs: settings.preferredPoPCodes,
             excludedPoPs: settings.excludedPoPCodes
         )?.endpoint
     }

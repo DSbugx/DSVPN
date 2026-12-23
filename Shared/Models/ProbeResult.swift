@@ -141,6 +141,11 @@ struct ProbeResult: Codable, Equatable, Sendable {
         }
     }
 
+    func isPreferred(by preferredPoPs: Set<String>) -> Bool {
+        guard !preferredPoPs.isEmpty, let colo = normalizedColo else { return false }
+        return preferredPoPs.contains(colo)
+    }
+
     func isExcluded(by excludedPoPs: Set<String>) -> Bool {
         guard !excludedPoPs.isEmpty, let colo = normalizedColo else { return false }
         return excludedPoPs.contains(colo)
@@ -198,15 +203,16 @@ struct ProbeResult: Codable, Equatable, Sendable {
     }
 
     static func isBetter(_ lhs: ProbeResult, _ rhs: ProbeResult) -> Bool {
-        isBetter(lhs, rhs, preference: .asia, excludedPoPs: [])
+        isBetter(lhs, rhs, preference: .asia, preferredPoPs: [], excludedPoPs: [])
     }
 
-    /// Strict weak ordering with configurable PoP region preference and soft-exclusion.
+    /// Strict weak ordering with configurable PoP preference (explicit city list or legacy region) and soft-exclusion.
     /// Soft-excluded PoPs always rank after non-excluded reachable PoPs while remaining available as fallback.
     static func isBetter(
         _ lhs: ProbeResult,
         _ rhs: ProbeResult,
         preference: UserSettings.PoPPreference,
+        preferredPoPs: Set<String> = [],
         excludedPoPs: Set<String>
     ) -> Bool {
         let lhsReachable = lhs.median != nil
@@ -220,13 +226,21 @@ struct ProbeResult: Codable, Equatable, Sendable {
             if lhsExcluded != rhsExcluded { return !lhsExcluded }
         }
 
+        // Explicit preferred PoP cities strictly precede non-preferred cities.
+        if !preferredPoPs.isEmpty {
+            let lhsPreferred = lhs.isPreferred(by: preferredPoPs)
+            let rhsPreferred = rhs.isPreferred(by: preferredPoPs)
+            if lhsPreferred != rhsPreferred { return lhsPreferred }
+        }
+
         // Exact rational comparison of Laplace-smoothed reliability: (successes + 1) / (samples + 2).
         let leftRel = Int64(lhs.successes.count + 1) * Int64(rhs.samples.count + 2)
         let rightRel = Int64(rhs.successes.count + 1) * Int64(lhs.samples.count + 2)
         if leftRel != rightRel { return leftRel > rightRel }
 
-        let lhsGeo = lhs.geoPenaltyOffsetMs(preference: preference)
-        let rhsGeo = rhs.geoPenaltyOffsetMs(preference: preference)
+        let effectivePref: UserSettings.PoPPreference = preferredPoPs.isEmpty ? preference : .latencyOnly
+        let lhsGeo = lhs.geoPenaltyOffsetMs(preference: effectivePref)
+        let rhsGeo = rhs.geoPenaltyOffsetMs(preference: effectivePref)
         let leftBand = lhs.median.map { max(Int64(0), Int64($0) + lhsGeo) / 100 } ?? Int64.max
         let rightBand = rhs.median.map { max(Int64(0), Int64($0) + rhsGeo) / 100 } ?? Int64.max
         if leftBand != rightBand { return leftBand < rightBand }
@@ -237,8 +251,8 @@ struct ProbeResult: Codable, Equatable, Sendable {
         let rhsP90 = rhs.p90 == .max ? Int64.max : Int64(rhs.p90) + rhsGeo
         if lhsP90 != rhsP90 { return lhsP90 < rhsP90 }
 
-        let lhsQuant = lhs.quantizedCompositeScore(preference: preference)
-        let rhsQuant = rhs.quantizedCompositeScore(preference: preference)
+        let lhsQuant = lhs.quantizedCompositeScore(preference: effectivePref)
+        let rhsQuant = rhs.quantizedCompositeScore(preference: effectivePref)
         if lhsQuant != rhsQuant { return lhsQuant < rhsQuant }
 
         let lhsMean = lhs.mean == .max ? Int64.max : Int64(lhs.mean) + lhsGeo
@@ -268,12 +282,14 @@ struct ProbeResult: Codable, Equatable, Sendable {
         _ results: [ProbeResult],
         limit: Int,
         preference: UserSettings.PoPPreference = .asia,
+        preferredPoPs: [String] = [],
         excludedPoPs: [String] = []
     ) -> [ProbeResult] {
         guard limit > 0, !results.isEmpty else { return [] }
+        let preferredSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(preferredPoPs))
         let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(excludedPoPs))
         let compare: (ProbeResult, ProbeResult) -> Bool = { lhs, rhs in
-            isBetter(lhs, rhs, preference: preference, excludedPoPs: excludedSet)
+            isBetter(lhs, rhs, preference: preference, preferredPoPs: preferredSet, excludedPoPs: excludedSet)
         }
         let sorted = results.sorted(by: compare)
         if sorted.count <= 1 { return Array(sorted.prefix(limit)) }

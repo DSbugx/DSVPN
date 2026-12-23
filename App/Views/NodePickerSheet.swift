@@ -420,8 +420,9 @@ struct NodePickerSheet: View {
                                 .lineLimit(1)
                         }
 
-                        if let probe, probe.isNearbyPoP {
-                            Text(t("亚洲优选"))
+                        let preferredSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(model.settings.preferredPoPCodes))
+                        if let probe, !preferredSet.isEmpty ? probe.isPreferred(by: preferredSet) : (model.settings.popPreference == .asia && probe.isNearbyPoP) {
+                            Text(t(preferredSet.isEmpty ? "亚洲优选" : "偏好地区"))
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(DSTheme.emerald)
                                 .padding(.horizontal, 6)

@@ -379,6 +379,37 @@ struct UserSettings: Codable, Equatable, Sendable {
         static let knownCodes: Set<String> = Set(groups.flatMap { $0.items.map(\.code) })
         static let europeCodes: [String] = ["FRA", "AMS", "LHR", "CDG", "MAD", "WAW", "ARN", "ZRH"]
 
+        static func cityName(for code: String) -> String {
+            let norm = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            for group in groups {
+                if let item = group.items.first(where: { $0.code == norm }) {
+                    return item.cityName
+                }
+            }
+            return norm
+        }
+
+        /// Dynamic relative-ranking quick-select quota linked to optimization strength.
+        /// Guarantees `preferTop + excludeBottom <= measuredCount` (zero overlap) and never excludes the sole reachable PoP.
+        static func quickSelectCounts(measuredCount n: Int, strength: UserSettings.Strength) -> (preferTop: Int, excludeBottom: Int) {
+            let cap: Int
+            switch strength {
+            case .low: cap = 1
+            case .medium: cap = 2
+            case .high: cap = 3
+            }
+            let preferTop: Int
+            if n <= 0 {
+                preferTop = 0
+            } else if n == 1 {
+                preferTop = 1
+            } else {
+                preferTop = min(cap, max(1, n / 2))
+            }
+            let excludeBottom = n <= 1 ? 0 : min(cap, max(0, n - preferTop))
+            return (preferTop, excludeBottom)
+        }
+
         static func sanitizeExcludedPoPs(_ codes: [String]) -> [String] {
             var seen = Set<String>()
             var out: [String] = []
@@ -397,7 +428,14 @@ struct UserSettings: Codable, Equatable, Sendable {
     var selectedGLaDOSNodeID: String? = nil
     var anytlsQUICPolicy: AnyTLSQUICPolicy = .fastFallbackTCP
     var awgI1Preset: AWGI1Preset = .dns
+    struct PoPLatencySummary: Equatable, Sendable {
+        let code: String
+        let minLatencyMS: Int
+        let nodeCount: Int
+    }
+
     var popPreference: PoPPreference = .asia
+    var preferredPoPCodes: [String] = []
     var excludedPoPCodes: [String] = []
 
     /// Backward-compatible view onto `privacyMode` (true for `.standard` and `.strict`, false for `.off`).
@@ -421,7 +459,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         case notificationSettings
         case selectedGLaDOSNodeID
         case anytlsQUICPolicy
-        case awgI1Preset, popPreference, excludedPoPCodes
+        case awgI1Preset, popPreference, preferredPoPCodes, excludedPoPCodes
     }
     private enum LegacyCodingKeys: String, CodingKey { case cacheHours, dnsLeakProtection }
     init(from decoder: Decoder) throws {
@@ -490,6 +528,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         anytlsQUICPolicy = try c.decodeIfPresent(AnyTLSQUICPolicy.self, forKey: .anytlsQUICPolicy) ?? .fastFallbackTCP
         awgI1Preset = try c.decodeIfPresent(AWGI1Preset.self, forKey: .awgI1Preset) ?? .dns
         popPreference = try c.decodeIfPresent(PoPPreference.self, forKey: .popPreference) ?? .asia
+        preferredPoPCodes = PoPCatalog.sanitizeExcludedPoPs(try c.decodeIfPresent([String].self, forKey: .preferredPoPCodes) ?? [])
         excludedPoPCodes = PoPCatalog.sanitizeExcludedPoPs(try c.decodeIfPresent([String].self, forKey: .excludedPoPCodes) ?? [])
     }
     private static func daysForLegacyCache(hours: Int?) -> Int {

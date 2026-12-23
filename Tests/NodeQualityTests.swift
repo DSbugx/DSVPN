@@ -136,4 +136,67 @@ final class NodeQualityTests: XCTestCase {
         XCTAssertEqual(decoded.popPreference, .asia)
         XCTAssertEqual(decoded.excludedPoPCodes, [])
     }
+
+    func testNodeCacheDropsExcludedPoPsWhenNonExcludedExistAndFallsBackWhenAllExcluded() throws {
+        let identity = account()
+        func makePoP(_ ip: String, _ ms: Int32, _ colo: String) -> ProbeResult {
+            var r = ProbeResult(endpoint: WARPEndpoint(host: ip, port: 2408, kind: .wg),
+                samples: [ms, ms], testedAt: now, qualityVersion: 4)
+            r.exitColo = colo
+            return r
+        }
+        var settings = UserSettings()
+        settings.tunnelProtocol = .wg
+        settings.strength = .medium
+        settings.excludedPoPCodes = ["AMS", "FRA"]
+
+        let sin = makePoP("8.35.211.29", 88, "SIN")
+        let sjc = makePoP("8.6.112.107", 180, "SJC")
+        let ams = makePoP("188.114.97.252", 95, "AMS")
+        let fra = makePoP("188.114.98.106", 105, "FRA")
+
+        let cache = try NodeCache(account: identity, results: [sin, sjc, ams, fra], now: now, settings: settings)
+        XCTAssertEqual(cache.results.count, 2)
+        XCTAssertFalse(cache.results.contains { $0.normalizedColo == "AMS" || $0.normalizedColo == "FRA" })
+
+        let fallbackCache = try NodeCache(account: identity, results: [ams, fra], now: now, settings: settings)
+        XCTAssertEqual(fallbackCache.results.count, 2)
+    }
+
+    func testPoPQuickSelectCountsLinkToStrengthWithZeroOverlap() {
+        for strength in UserSettings.Strength.allCases {
+            let zero = UserSettings.PoPCatalog.quickSelectCounts(measuredCount: 0, strength: strength)
+            XCTAssertEqual(zero.preferTop, 0)
+            XCTAssertEqual(zero.excludeBottom, 0)
+            let one = UserSettings.PoPCatalog.quickSelectCounts(measuredCount: 1, strength: strength)
+            XCTAssertEqual(one.preferTop, 1)
+            XCTAssertEqual(one.excludeBottom, 0)
+            for n in 2...10 {
+                let q = UserSettings.PoPCatalog.quickSelectCounts(measuredCount: n, strength: strength)
+                XCTAssertGreaterThanOrEqual(q.preferTop, 1)
+                XCTAssertLessThanOrEqual(q.preferTop + q.excludeBottom, n)
+            }
+        }
+        let med4 = UserSettings.PoPCatalog.quickSelectCounts(measuredCount: 4, strength: .medium)
+        XCTAssertEqual(med4.preferTop, 2)
+        XCTAssertEqual(med4.excludeBottom, 2)
+        let high6 = UserSettings.PoPCatalog.quickSelectCounts(measuredCount: 6, strength: .high)
+        XCTAssertEqual(high6.preferTop, 3)
+        XCTAssertEqual(high6.excludeBottom, 3)
+    }
+
+    func testExplicitPreferredPoPCodesOverrideDefaultRegionOrder() throws {
+        func makePoP(_ ip: String, _ ms: Int32, _ colo: String) -> ProbeResult {
+            var r = ProbeResult(endpoint: WARPEndpoint(host: ip, port: 2408, kind: .wg),
+                samples: [ms, ms], testedAt: now, qualityVersion: 4)
+            r.exitColo = colo
+            return r
+        }
+        let sin = makePoP("8.35.211.29", 80, "SIN")
+        let sjc = makePoP("8.6.112.107", 170, "SJC")
+        let lax = makePoP("8.39.214.102", 190, "LAX")
+
+        let top = ProbeResult.selectDiverseTop([sin, sjc, lax], limit: 3, preference: .asia, preferredPoPs: ["SJC"], excludedPoPs: [])
+        XCTAssertEqual(top.first?.normalizedColo, "SJC")
+    }
 }

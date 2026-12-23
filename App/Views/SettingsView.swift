@@ -49,6 +49,7 @@ struct SettingsView: View {
     @State private var deferredAlertTask: Task<Void, Never>?
     @State private var notificationAuthTask: Task<Void, Never>?
     @State private var notificationAuthToken = UUID()
+    @State private var activePoPPickerMode: PoPPickerSheet.Mode?
 
     private var localizedAnyTLSSubscriptionSummary: String {
         let total = model.allGLaDOSNodes.count
@@ -267,6 +268,32 @@ struct SettingsView: View {
         .id(model.settings.language)
         .navigationTitle(t("设置"))
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $activePoPPickerMode) { mode in
+            let summaries = poPLatencySummaries
+            PoPPickerSheet(
+                mode: mode,
+                language: model.settings.language,
+                strength: model.settings.strength,
+                selectedCodes: mode == .preferred ? model.settings.preferredPoPCodes : model.settings.excludedPoPCodes,
+                oppositeCodes: mode == .preferred ? model.settings.excludedPoPCodes : model.settings.preferredPoPCodes,
+                discoveredCodes: discoveredPoPCodes(from: summaries),
+                latencySummaries: summaries
+            ) { updated in
+                let sanitized = UserSettings.PoPCatalog.sanitizeExcludedPoPs(updated)
+                let updatedSet = Set(sanitized)
+                var value = model.settings
+                if mode == .preferred {
+                    value.preferredPoPCodes = sanitized
+                    value.popPreference = .latencyOnly
+                    value.excludedPoPCodes.removeAll { updatedSet.contains($0) }
+                } else {
+                    value.excludedPoPCodes = sanitized
+                    value.preferredPoPCodes.removeAll { updatedSet.contains($0) }
+                }
+                guard value != model.settings else { return }
+                do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
+            }
+        }
         .task(id: "\(model.connected)-\(scenePhase == .active)") {
             guard model.connected else {
                 runtimeTelemetry = nil
@@ -599,6 +626,10 @@ struct SettingsView: View {
 
         hairlineDivider
 
+        cloudflarePoPAndAWGRows
+
+        hairlineDivider
+
         NavigationLink {
             CacheDurationSelectionView(model: model, selection: cacheDurationBinding)
         } label: {
@@ -764,6 +795,10 @@ struct SettingsView: View {
 
         hairlineDivider
 
+        anytlsQUICPolicyRow
+
+        hairlineDivider
+
         HStack(spacing: 12) {
             glassBadge(systemName: "arrow.triangle.2.circlepath", tint: DSTheme.sapphire)
             VStack(alignment: .leading, spacing: 2) {
@@ -783,6 +818,250 @@ struct SettingsView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private var cloudflarePoPAndAWGRows: some View {
+        Button {
+            DSHaptics.selection()
+            activePoPPickerMode = .preferred
+        } label: {
+            HStack(spacing: 12) {
+                glassBadge(systemName: "globe.asia.australia.fill", tint: DSTheme.sapphire)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("出口地区偏好"))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(Color(.label))
+                    Text(preferredPoPSummaryText)
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 10)
+                chevronIcon
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(DSTactileButtonStyle())
+        .accessibilityIdentifier("preferredPoPButton")
+
+        hairlineDivider
+
+        Button {
+            DSHaptics.selection()
+            activePoPPickerMode = .excluded
+        } label: {
+            HStack(spacing: 12) {
+                glassBadge(systemName: "mappin.slash", tint: .orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("排除出口节点"))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(Color(.label))
+                    Text(excludedPoPSummaryText)
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 10)
+                chevronIcon
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(DSTactileButtonStyle())
+        .accessibilityIdentifier("excludedPoPButton")
+
+        hairlineDivider
+
+        HStack(spacing: 12) {
+            glassBadge(systemName: "shield.lefthalf.filled", tint: .teal)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(t("AWG 伪装首包"))
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(Color(.label))
+                if model.active {
+                    Text(t("重新连接后生效"))
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 10)
+            Menu {
+                ForEach(UserSettings.AWGI1Preset.allCases) { preset in
+                    Button {
+                        guard model.settings.awgI1Preset != preset else { return }
+                        DSHaptics.selection()
+                        var value = model.settings
+                        value.awgI1Preset = preset
+                        do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
+                    } label: {
+                        if model.settings.awgI1Preset == preset {
+                            Label(t(LocalizedText(preset.shortLabel)), systemImage: "checkmark")
+                        } else {
+                            Text(t(LocalizedText(preset.shortLabel)))
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(t(LocalizedText(model.settings.awgI1Preset.shortLabel)))
+                        .font(.caption.weight(.semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundStyle(DSTheme.sapphire)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(DSTheme.sapphire.opacity(isDark ? 0.20 : 0.12)))
+            }
+            .accessibilityIdentifier("awgI1PresetMenu")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private var anytlsQUICPolicyRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                glassBadge(systemName: "waveform.path.ecg", tint: .indigo)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("QUIC / UDP 转发策略"))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(Color(.label))
+                    Text(t("切换后立即生效，无需重新连接"))
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
+                }
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 2) {
+                ForEach(UserSettings.AnyTLSQUICPolicy.allCases) { policy in
+                    anytlsQUICPolicyButton(policy)
+                }
+            }
+            .padding(3)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isDark ? Color.white.opacity(0.08) : Color(.tertiarySystemFill))
+            )
+            .accessibilityIdentifier("anytlsQUICPolicyPicker")
+
+            Text(t(LocalizedText(model.settings.anytlsQUICPolicy.detailDescription)))
+                .font(.caption)
+                .foregroundStyle(Color(.secondaryLabel))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func anytlsQUICPolicyButton(_ policy: UserSettings.AnyTLSQUICPolicy) -> some View {
+        let isSelected = model.settings.anytlsQUICPolicy == policy
+        return Button {
+            guard model.settings.anytlsQUICPolicy != policy else { return }
+            DSHaptics.selection()
+            var value = model.settings
+            value.anytlsQUICPolicy = policy
+            do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
+        } label: {
+            Text(t(LocalizedText(policy.shortLabel)))
+                .font(.caption.weight(isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? .white : Color(.secondaryLabel))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isSelected ? DSTheme.sapphire : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(DSTactileButtonStyle())
+    }
+
+    private var preferredPoPSummaryText: String {
+        let codes = model.settings.preferredPoPCodes
+        guard !codes.isEmpty else { return t("不限地区（按延迟排序）") }
+        let names = codes.prefix(3).map { t(LocalizedText(UserSettings.PoPCatalog.cityName(for: $0))) }
+        let joined = names.joined(separator: "、")
+        if codes.count > 3 {
+            return "\(joined) \(t("等")) \(codes.count) \(t("个"))"
+        }
+        return joined
+    }
+
+    private var excludedPoPSummaryText: String {
+        let codes = model.settings.excludedPoPCodes
+        guard !codes.isEmpty else { return t("未设置") }
+        let preview = codes.prefix(3).joined(separator: ", ")
+        let suffix = codes.count > 3 ? "…" : ""
+        return "\(t("已排除")) \(codes.count) · \(preview)\(suffix)"
+    }
+
+    private var poPLatencySummaries: [String: UserSettings.PoPLatencySummary] {
+        var bestByCode: [String: Int] = [:]
+        var endpointsByCode: [String: Set<String>] = [:]
+
+        func record(colo rawColo: String?, latencyMS: Int?, endpointID: String) {
+            guard let raw = rawColo?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                  raw.count == 3,
+                  let ms = latencyMS, ms > 0 else { return }
+            endpointsByCode[raw, default: []].insert(endpointID)
+            if let prev = bestByCode[raw] {
+                bestByCode[raw] = min(prev, ms)
+            } else {
+                bestByCode[raw] = ms
+            }
+        }
+
+        var caches: [NodeCache] = []
+        if let activeCache = model.cache { caches.append(activeCache) }
+        let store = NodeCacheStore()
+        for kind in [WARPProtocol.wg, WARPProtocol.awg] {
+            if let loaded = try? store.load(for: model.settings.forProtocol(kind)) {
+                caches.append(loaded)
+            }
+        }
+        let measStore = NodeMeasurementStore()
+        for cache in caches {
+            let savedMeas = measStore.load(for: cache)
+            for res in cache.results {
+                let live = model.measurements[res.endpoint.id] ?? savedMeas[res.endpoint.id]
+                let colo = (live?.exitColo?.isEmpty == false ? live?.exitColo : res.normalizedColo)
+                let ms = (live?.latencyMS ?? 0) > 0 ? live?.latencyMS : res.median.map(Int.init)
+                record(colo: colo, latencyMS: ms, endpointID: res.endpoint.id)
+            }
+        }
+        for (epID, m) in model.measurements where (m.latencyMS ?? 0) > 0 {
+            record(colo: m.exitColo, latencyMS: m.latencyMS, endpointID: epID)
+        }
+
+        var out: [String: UserSettings.PoPLatencySummary] = [:]
+        for (code, minMs) in bestByCode {
+            out[code] = UserSettings.PoPLatencySummary(
+                code: code,
+                minLatencyMS: minMs,
+                nodeCount: max(1, endpointsByCode[code]?.count ?? 1)
+            )
+        }
+        return out
+    }
+
+    private func discoveredPoPCodes(from summaries: [String: UserSettings.PoPLatencySummary]) -> [String] {
+        var extra = Set<String>()
+        for code in summaries.keys where !UserSettings.PoPCatalog.knownCodes.contains(code) {
+            extra.insert(code)
+        }
+        if let loc = model.connectionLocation?.colo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           loc.count == 3, !UserSettings.PoPCatalog.knownCodes.contains(loc) {
+            extra.insert(loc)
+        }
+        return extra.sorted()
     }
 
     // MARK: - Frosted Bento Surface Helpers

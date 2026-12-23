@@ -76,10 +76,15 @@ actor MihomoOptimizer: NodeOptimizing {
                 && NodeCache.isRecentHistory($0, now: Date())
                 && (config.cacheNeverExpires || Date() < config.cacheExpiry(from: $0.testedAt))
         }
+        let combined = measured + history
+        let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(config.excludedPoPCodes))
+        let filtered = excludedSet.isEmpty ? combined : combined.filter { !$0.isExcluded(by: excludedSet) }
+        let effective = filtered.isEmpty ? combined : filtered
         return ProbeResult.selectDiverseTop(
-            measured + history,
+            effective,
             limit: config.strength.cacheSize,
             preference: config.popPreference,
+            preferredPoPs: config.preferredPoPCodes,
             excludedPoPs: config.excludedPoPCodes
         )
 

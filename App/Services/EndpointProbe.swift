@@ -42,14 +42,20 @@ enum EndpointProbe {
         var didResetCursorForSupplement = state.didResetCursorForSupplement ?? false
         var consecutiveSocketUnavailable = 0
         var waveController = AdaptiveWaveController(isCellular: isExpensiveNetwork)
+        let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(settings.excludedPoPCodes))
+        let nonExcludedCount: ([ProbeResult]) -> Int = { items in
+            guard !excludedSet.isEmpty else { return items.count }
+            return items.reduce(0) { $0 + ($1.isExcluded(by: excludedSet) ? 0 : 1) }
+        }
+        var probedIDs = Set(state.completed.map(\.endpoint.id))
         let minimumDesiredNodes = min(3, targetCount)
-        while state.completed.count < targetCount {
+        while nonExcludedCount(state.completed) < targetCount {
             try Task.checkCancellation()
             var remaining = state.candidates.dropFirst(state.cursor)
             if state.pending.isEmpty && remaining.isEmpty {
                 if !didResetCursorForSupplement,
                    consecutiveSocketUnavailable == 0,
-                   state.completed.count < minimumDesiredNodes,
+                   nonExcludedCount(state.completed) < minimumDesiredNodes,
                    !state.candidates.isEmpty,
                    now + 6 < deadline {
                     didResetCursorForSupplement = true
@@ -67,7 +73,8 @@ enum EndpointProbe {
                     let profile = waveController.currentProfile
                     let udpBatchSize = min(profile.batchSize, remaining.count)
                     let rawBatch = Array(remaining.prefix(udpBatchSize))
-                    var excludedIDs = Set(state.completed.map(\.endpoint.id))
+                    var excludedIDs = probedIDs
+                    excludedIDs.formUnion(state.completed.map(\.endpoint.id))
                     excludedIDs.formUnion(state.pending.map(\.id))
                     let nodes = rawBatch.filter { !excludedIDs.contains($0.id) }
                     if nodes.isEmpty {
@@ -87,7 +94,7 @@ enum EndpointProbe {
                             endpoints: nodes,
                             account: account,
                             timeout: min(profile.timeoutSeconds, max(0.9, deadline - now)),
-                            maxWinners: max(targetCount * 2, 12),
+                            maxWinners: excludedSet.isEmpty ? max(targetCount * 2, 12) : max(targetCount * 3, 18),
                             bindInterface: bindInterface,
                             pacingMicroseconds: profile.pacingMicroseconds,
                             awgI1Preset: settings.awgI1Preset
@@ -124,12 +131,13 @@ enum EndpointProbe {
                     // Sliding-window concurrent pool: each slot launches and tears down its own Rust bridge independently,
                     // refilling immediately on completion and cancelling remaining slow tasks as soon as targetCount is met.
                     var queue = state.pending
-                    var completedCount = state.completed.count
+                    var completedCount = nonExcludedCount(state.completed)
                     var launchedOffset = 0
                     try await withThrowingTaskGroup(of: Bool.self) { group in
                         func enqueueNext() {
                             guard !queue.isEmpty, completedCount < targetCount, now < deadline else { return }
                             let endpoint = queue.removeFirst()
+                            probedIDs.insert(endpoint.id)
                             let slotIndex = completedCount + launchedOffset
                             launchedOffset += 1
                             group.addTask {
@@ -141,7 +149,14 @@ enum EndpointProbe {
                                     throw CancellationError()
                                 } catch {
                                     try Task.checkCancellation()
-                                    try await journal.finish(nil, endpoint: endpoint, maxCompleted: targetCount)
+                                    try await journal.finish(
+                                        nil,
+                                        endpoint: endpoint,
+                                        maxCompleted: targetCount,
+                                        preference: settings.popPreference,
+                                        preferredPoPs: settings.preferredPoPCodes,
+                                        excludedPoPs: settings.excludedPoPCodes
+                                    )
                                     Diagnostics.record("trace \(endpoint.id) bridge start failed: \(error.localizedDescription)", process: "probe")
                                     return false
                                 }
@@ -189,6 +204,12 @@ enum EndpointProbe {
                 break
             }
         }
+        if !excludedSet.isEmpty {
+            let nonExcluded = state.completed.filter { !$0.isExcluded(by: excludedSet) }
+            if !nonExcluded.isEmpty {
+                return nonExcluded
+            }
+        }
         return state.completed
     }
 
@@ -215,12 +236,28 @@ enum EndpointProbe {
             result?.exitIP = loc.ip
         }
         try Task.checkCancellation()
-        try await journal.finish(result, endpoint: endpoint, maxCompleted: targetCount)
+        let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(settings.excludedPoPCodes))
+        let isExcluded = result?.isExcluded(by: excludedSet) ?? false
+        try await journal.finish(
+            result,
+            endpoint: endpoint,
+            maxCompleted: targetCount,
+            preference: settings.popPreference,
+            preferredPoPs: settings.preferredPoPCodes,
+            excludedPoPs: settings.excludedPoPCodes
+        )
         let extra = session.lastDiagnosticNote.map { " \($0)" } ?? ""
-        let suffix = result == nil ? " (\(bridge.diagnosticSummary)\(extra))" : ""
+        let suffix: String
+        if result == nil {
+            suffix = " (\(bridge.diagnosticSummary)\(extra))"
+        } else if isExcluded {
+            suffix = " excluded=\(result?.normalizedColo ?? "?")"
+        } else {
+            suffix = ""
+        }
         Diagnostics.record("trace \(endpoint.id) verified=\(result?.successes.count ?? 0)/\(tier.minimumRounds)\(suffix)", process: "probe")
-        if let result { await progress(.sample(result)) }
-        return result != nil
+        if let result, !isExcluded { await progress(.sample(result)) }
+        return result != nil && !isExcluded
     }
 
     static func measureLatency(nodes: [WARPEndpoint], account: WARPAccount, settings: UserSettings,
