@@ -972,9 +972,10 @@ struct SettingsView: View {
         if preferred.isEmpty && excluded.isEmpty {
             return t("不限地区（按延迟排序）")
         }
+        let resolvedLanguage = model.settings.language.resolved
         let separator: String = {
-            switch model.settings.language {
-            case .english: return ", "
+            switch resolvedLanguage {
+            case .english, .system: return ", "
             case .persian: return "، "
             case .simplifiedChinese, .traditionalChinese: return "、"
             }
@@ -983,8 +984,8 @@ struct SettingsView: View {
             let names = codes.prefix(3).map { t(LocalizedText(UserSettings.PoPCatalog.cityName(for: $0))) }
             let joined = names.joined(separator: separator)
             guard codes.count > 3 else { return joined }
-            switch model.settings.language {
-            case .english, .persian:
+            switch resolvedLanguage {
+            case .english, .persian, .system:
                 return "\(joined) (\(codes.count))"
             case .simplifiedChinese, .traditionalChinese:
                 return "\(joined) \(t("等")) \(codes.count) \(t("个"))"
