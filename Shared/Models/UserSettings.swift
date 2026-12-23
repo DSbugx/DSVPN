@@ -431,7 +431,7 @@ struct UserSettings: Codable, Equatable, Sendable {
     var selectedGLaDOSNodeID: String? = nil
     var anytlsQUICPolicy: AnyTLSQUICPolicy = .fastFallbackTCP
     var awgI1Preset: AWGI1Preset = .dns
-    struct PoPLatencySummary: Equatable, Sendable {
+    struct PoPLatencySummary: Codable, Equatable, Sendable {
         let code: String
         let minLatencyMS: Int
         let maxLatencyMS: Int

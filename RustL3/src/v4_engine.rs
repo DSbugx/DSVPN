@@ -3159,7 +3159,7 @@ fn spawn_wg_handshake_retry(sock: &Arc<UdpSocket>, pkt: &[u8], stats: Option<&Ar
     if pkt.is_empty() || pkt.len() > 256 {
         return;
     }
-    let acquired = ACTIVE_WG_HS_RETRIES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+    let acquired = ACTIVE_WG_HS_RETRIES.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
         if cur < 4 {
             Some(cur + 1)
         } else {
@@ -3897,6 +3897,9 @@ async fn run_engine_loop(
     let mut wg_enc_buf = vec![0u8; 4096];
     let mut wg_tick = tokio::time::interval(Duration::from_millis(250));
     wg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut wg_tick_slow = false;
+    let mut wg_last_pkt_count: u64 = 0;
+    let mut wg_last_activity = Instant::now();
     let mut dns_retry_tick = tokio::time::interval(Duration::from_millis(350));
     dns_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut doh_poll_tick = tokio::time::interval(Duration::from_millis(25));
@@ -3908,12 +3911,26 @@ async fn run_engine_loop(
     let mut pending_tx_pkt: Option<Vec<u8>> = None;
 
     while alive.load(Ordering::Acquire) {
+        let cur_tun_pkts = stats
+            .packets_from_system
+            .load(Ordering::Relaxed)
+            .wrapping_add(stats.packets_to_system.load(Ordering::Relaxed));
+        if cur_tun_pkts != wg_last_pkt_count {
+            wg_last_pkt_count = cur_tun_pkts;
+            wg_last_activity = Instant::now();
+            if wg_tick_slow {
+                let fast = Duration::from_millis(250);
+                wg_tick = tokio::time::interval_at(tokio::time::Instant::now() + fast, fast);
+                wg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                wg_tick_slow = false;
+            }
+        }
         if trim_requested.swap(false, Ordering::AcqRel) {
             uot_mgr.evict_expired();
             { let next_trim = tcp_trim_tx.borrow().wrapping_add(1); let _ = tcp_trim_tx.send(next_trim); }
             while let Ok(p) = ingest_rx.try_recv() {
                 let plen = p.len();
-                let _ = ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
+                let _ = ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
             }
             pending_tx_pkt = None;
             prefer_tx_next = false;
@@ -4028,7 +4045,7 @@ async fn run_engine_loop(
             if pending_tx_pkt.is_none() {
                 if let Ok(p) = ingest_rx.try_recv() {
                     let plen = p.len();
-                    let _ = ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
+                    let _ = ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
                     pending_tx_pkt = Some(p);
                 }
             }
@@ -4219,7 +4236,7 @@ async fn run_engine_loop(
                             { let next_gen = dns_net_gen_tx.borrow().wrapping_add(1); let _ = dns_net_gen_tx.send(next_gen); }
                             while let Ok(p) = ingest_rx.try_recv() {
                                 let plen = p.len();
-                                let _ = ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
+                                let _ = ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
                             }
                             pending_tx_pkt = None;
                             prefer_tx_next = false;
@@ -4769,6 +4786,23 @@ async fn run_engine_loop(
                             spawn_async_tunnel_rebind(rebind_tx.clone(), rebind_seq, addr, retry_if, cfg.clone(), "timer/expiry", None);
                         }
                     }
+                    let should_slow = !is_primary_anytls
+                        && warp_udp.is_some()
+                        && post_rebind_verify_deadline.is_none()
+                        && !rebind_in_flight
+                        && !trigger_auto_rebind
+                        && wg_last_activity.elapsed() >= Duration::from_secs(30);
+                    if should_slow && !wg_tick_slow {
+                        let slow = Duration::from_millis(1000);
+                        wg_tick = tokio::time::interval_at(tokio::time::Instant::now() + slow, slow);
+                        wg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        wg_tick_slow = true;
+                    } else if !should_slow && wg_tick_slow {
+                        let fast = Duration::from_millis(250);
+                        wg_tick = tokio::time::interval_at(tokio::time::Instant::now() + fast, fast);
+                        wg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        wg_tick_slow = false;
+                    }
                 }
             }
 
@@ -5151,7 +5185,7 @@ async fn run_engine_loop(
             } => {
                 if !already_accounted {
                     let first_len = first_pkt.len();
-                    let _ = ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(first_len)));
+                    let _ = ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(first_len)));
                 }
                 let mut next_pkt = Some(first_pkt);
                 for _ in 0..32 {
@@ -5160,7 +5194,7 @@ async fn run_engine_loop(
                         None => match ingest_rx.try_recv() {
                             Ok(p) => {
                                 let plen = p.len();
-                                let _ = ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
+                                let _ = ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
                                 p
                             }
                             Err(_) => break,
@@ -6995,7 +7029,7 @@ pub unsafe extern "C" fn dsvpn_v4_ingest_packet(
     eng.stats.packets_from_system.fetch_add(1, Ordering::Relaxed);
     if eng
         .ingest_queued_bytes
-        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+        .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
             let next = cur.saturating_add(len);
             if next <= MAX_INGEST_QUEUED_BYTES {
                 Some(next)
@@ -7012,7 +7046,7 @@ pub unsafe extern "C" fn dsvpn_v4_ingest_packet(
     match eng.ingest_tx.try_send(slice.to_vec()) {
         Ok(()) => 0,
         Err(_) => {
-            let _ = eng.ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(len)));
+            let _ = eng.ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(len)));
             eng.stats.ingest_drops.fetch_add(1, Ordering::Relaxed);
             -2
         }

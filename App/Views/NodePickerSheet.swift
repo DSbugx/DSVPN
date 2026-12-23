@@ -760,7 +760,7 @@ struct NodePickerSheet: View {
         .task {
             model.gladosError = nil
             model.nodeSwitchError = nil
-            model.reloadGLaDOSState()
+            await model.reloadGLaDOSStateAsync()
             if model.gladosLatenciesMs.isEmpty && !model.isAnyTLSBusy && model.isPhysicalNetworkSatisfied {
                 await model.measureGLaDOSNodes()
             }

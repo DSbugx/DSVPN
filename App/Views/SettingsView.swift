@@ -310,13 +310,15 @@ struct SettingsView: View {
                 do { try await Task.sleep(for: .seconds(5)) } catch { break }
             }
         }
+        .task {
+            await model.reloadGLaDOSStateAsync()
+        }
         .onAppear {
             if !didInitLineTab {
                 selectedLineTab = model.settings.protocolPreference == .glados ? .anytls : .cloudflare
                 didInitLineTab = true
             }
             model.refreshPersonalAccount()
-            model.reloadGLaDOSState()
             refreshExportCount()
             if presentedAlertMessage == nil {
                 if let err = validationError {
@@ -827,7 +829,6 @@ struct SettingsView: View {
     @ViewBuilder
     private var cloudflarePoPAndAWGRows: some View {
         Button {
-            DSHaptics.selection()
             showingPoPPolicySheet = true
         } label: {
             HStack(spacing: 12) {
@@ -1009,6 +1010,7 @@ struct SettingsView: View {
         var bestByCode: [String: Int] = [:]
         var worstByCode: [String: Int] = [:]
         var endpointsByCode: [String: Set<String>] = [:]
+        var baselineCountsByCode: [String: Int] = [:]
         mutating func record(colo rawColo: String?, latencyMS: Int?, endpointID: String) {
             guard let raw = rawColo?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
                   raw.count == 3,
@@ -1025,14 +1027,31 @@ struct SettingsView: View {
                 worstByCode[raw] = ms
             }
         }
+        mutating func mergeSummary(_ summary: UserSettings.PoPLatencySummary) {
+            let code = summary.code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard code.count == 3, summary.minLatencyMS > 0 else { return }
+            let hi = max(summary.minLatencyMS, summary.maxLatencyMS)
+            if let prev = bestByCode[code] {
+                bestByCode[code] = min(prev, summary.minLatencyMS)
+            } else {
+                bestByCode[code] = summary.minLatencyMS
+            }
+            if let prevMax = worstByCode[code] {
+                worstByCode[code] = max(prevMax, hi)
+            } else {
+                worstByCode[code] = hi
+            }
+            baselineCountsByCode[code] = max(baselineCountsByCode[code] ?? 0, max(1, summary.nodeCount))
+        }
         func summarize() -> [String: UserSettings.PoPLatencySummary] {
             var out: [String: UserSettings.PoPLatencySummary] = [:]
             for (code, minMs) in bestByCode {
+                let count = max(endpointsByCode[code]?.count ?? 0, baselineCountsByCode[code] ?? 0)
                 out[code] = UserSettings.PoPLatencySummary(
                     code: code,
                     minLatencyMS: minMs,
                     maxLatencyMS: worstByCode[code] ?? minMs,
-                    nodeCount: max(1, endpointsByCode[code]?.count ?? 1)
+                    nodeCount: max(1, count)
                 )
             }
             return out
@@ -1055,13 +1074,26 @@ struct SettingsView: View {
             }
         }
         let measStore = NodeMeasurementStore()
+        var fingerprintsByKind: [WARPProtocol: String] = [:]
         for cache in caches {
+            fingerprintsByKind[cache.kind] = cache.accountFingerprint
             let savedMeas = measStore.load(for: cache)
             for res in cache.results {
                 let live = model.measurements[res.endpoint.id] ?? savedMeas[res.endpoint.id]
                 let colo = (live?.exitColo?.isEmpty == false ? live?.exitColo : res.normalizedColo)
                 let ms = (live?.latencyMS ?? 0) > 0 ? live?.latencyMS : res.median.map(Int.init)
                 bucket.record(colo: colo, latencyMS: ms, endpointID: res.endpoint.id)
+            }
+        }
+        let baselineStore = PoPBaselineStore()
+        let accountsStore = KeychainAccountStore()
+        let family = model.settings.addressFamily
+        for kind in [WARPProtocol.wg, WARPProtocol.awg] {
+            let fp = fingerprintsByKind[kind] ?? (try? accountsStore.load(kind))?.fingerprint
+            if let fp, !fp.isEmpty {
+                for summary in baselineStore.load(kind: kind, family: family, accountFingerprint: fp).values {
+                    bucket.mergeSummary(summary)
+                }
             }
         }
         return bucket

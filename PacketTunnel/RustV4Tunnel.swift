@@ -46,6 +46,9 @@ private final class RustV4EngineHandle: @unchecked Sendable {
     }
 }
 
+private let cachedAFInet = NSNumber(value: AF_INET)
+private let cachedAFInet6 = NSNumber(value: AF_INET6)
+
 private func rustV4TunTxCallback(
     _ ctx: UnsafeMutableRawPointer?,
     _ data: UnsafePointer<UInt8>,
@@ -56,7 +59,7 @@ private func rustV4TunTxCallback(
     let box = Unmanaged<RustV4CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
     guard let tunnel = box.activeTunnel() else { return }
     let pkt = Data(bytes: data, count: len)
-    let proto = NSNumber(value: family == 6 ? AF_INET6 : AF_INET)
+    let proto = family == 6 ? cachedAFInet6 : cachedAFInet
     tunnel.writePacketToFlow(pkt, proto: proto)
 }
 
@@ -191,6 +194,8 @@ final class RustV4Tunnel: @unchecked Sendable {
     private var writeFlowFailures: UInt64 = 0
     private var writeFlushScheduled = false
     private var writeStopped = false
+    private var routingLogScratch = [UInt8](repeating: 0, count: 64 * 1024)
+    private var errorLogScratch = [UInt8](repeating: 0, count: 16 * 1024)
 
     init(provider: NEPacketTunnelProvider) {
         self.provider = provider
@@ -1105,6 +1110,143 @@ final class RustV4Tunnel: @unchecked Sendable {
         )
     }
 
+    struct MaintenanceStatsSnapshot {
+        let health: HealthSnapshot
+        let errStats: EngineErrorStats
+        let traffic: TrafficSnapshot
+        let routingLogVersion: UInt64
+    }
+
+    /// Single-pass stats snapshot for the 2s maintenance tick: invokes `dsvpn_v4_get_stats` and
+    /// `dsvpn_v4_get_proxy_stats` once each instead of up to 4x/2x per tick.
+    func maintenanceStatsSnapshot() -> MaintenanceStatsSnapshot {
+        guard let handle = currentEngineHandle() else {
+            return MaintenanceStatsSnapshot(
+                health: HealthSnapshot(
+                    txPackets: 0, rxPackets: 0, txBytes: 0, rxBytes: 0,
+                    proxyTxPackets: 0, proxyRxPackets: 0, proxyTxBytes: 0, proxyRxBytes: 0,
+                    isRecentlyActive: false,
+                    udpIOErrors: 0, wgHandshakeFailures: 0, proxyErrors: 0
+                ),
+                errStats: .zero,
+                traffic: TrafficSnapshot(packetsFromSystem: 0, packetsToSystem: 0, rxBytes: 0, txBytes: 0),
+                routingLogVersion: 0
+            )
+        }
+        var st = DSVPNV4Stats()
+        dsvpn_v4_get_stats(handle.ptr, &st)
+        var pTxPkts: UInt64 = 0
+        var pRxPkts: UInt64 = 0
+        var pTxBytes: UInt64 = 0
+        var pRxBytes: UInt64 = 0
+        dsvpn_v4_get_proxy_stats(handle.ptr, &pTxPkts, &pRxPkts, &pTxBytes, &pRxBytes)
+        let now = ProcessInfo.processInfo.systemUptime
+        let nowBoot = Self.monotonicBootSeconds()
+        let rxAge = (st.rx_packets > 0 && st.uptime_ms >= st.last_rx_uptime_ms)
+            ? (st.uptime_ms - st.last_rx_uptime_ms)
+            : st.uptime_ms
+
+        lock.lock()
+        if st.rx_packets > lastObservedRxPacketsForBoot {
+            lastObservedRxPacketsForBoot = st.rx_packets
+            lastObservedRxBootSeconds = nowBoot
+        }
+        if st.rx_packets > lastRxPacketsObserved || st.tx_packets > lastTxPacketsObserved {
+            lastRxPacketsObserved = max(lastRxPacketsObserved, st.rx_packets)
+            lastTxPacketsObserved = max(lastTxPacketsObserved, st.tx_packets)
+            lastRxActivityUptime = now
+        }
+        let active = (now - lastRxActivityUptime) < 12.0
+
+        if sleeping {
+            lastErrorStatsProxyRx = pRxPkts
+            lastErrorStatsProxyTx = pTxPkts
+            errorStatsStallSinceMs = nil
+            errorStatsLastTxActivityMs = 0
+            errorStatsTxAtStallStart = pTxPkts
+            errorStatsNeedsBaselineResync = true
+        } else if errorStatsNeedsBaselineResync || st.uptime_ms < lastErrorStatsUptimeMs || pRxPkts > lastErrorStatsProxyRx {
+            errorStatsNeedsBaselineResync = false
+            lastErrorStatsProxyRx = pRxPkts
+            lastErrorStatsProxyTx = pTxPkts
+            errorStatsStallSinceMs = nil
+            errorStatsLastTxActivityMs = 0
+            errorStatsTxAtStallStart = pTxPkts
+        } else if pTxPkts > lastErrorStatsProxyTx {
+            let priorDelta: UInt64 = lastErrorStatsProxyTx >= errorStatsTxAtStallStart ? (lastErrorStatsProxyTx - errorStatsTxAtStallStart) : 0
+            if errorStatsStallSinceMs == nil
+                || (priorDelta < 8 && StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: st.uptime_ms, lastTxActivityMs: errorStatsLastTxActivityMs)) {
+                errorStatsStallSinceMs = st.uptime_ms
+                errorStatsTxAtStallStart = lastErrorStatsProxyTx
+            }
+            lastErrorStatsProxyTx = pTxPkts
+            errorStatsLastTxActivityMs = st.uptime_ms
+        } else if errorStatsStallSinceMs != nil {
+            let currentDelta: UInt64 = pTxPkts >= errorStatsTxAtStallStart ? (pTxPkts - errorStatsTxAtStallStart) : 0
+            if currentDelta < 8 && StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: st.uptime_ms, lastTxActivityMs: errorStatsLastTxActivityMs) {
+                errorStatsStallSinceMs = nil
+                errorStatsLastTxActivityMs = 0
+            }
+        }
+        lastErrorStatsUptimeMs = st.uptime_ms
+        let txDeltaDuringStall: UInt64 = pTxPkts >= errorStatsTxAtStallStart ? (pTxPkts - errorStatsTxAtStallStart) : 0
+        let stallDurationMs: UInt64 = errorStatsStallSinceMs.map { st.uptime_ms >= $0 ? (st.uptime_ms - $0) : 0 } ?? 0
+        let isProxyTxStalled = errorStatsStallSinceMs != nil && txDeltaDuringStall >= 8 && stallDurationMs >= 15_000
+        lock.unlock()
+
+        writeLock.lock()
+        let qDrops = writeQueueDrops
+        let fFails = writeFlowFailures
+        writeLock.unlock()
+
+        let health = HealthSnapshot(
+            txPackets: st.tx_packets,
+            rxPackets: st.rx_packets,
+            txBytes: st.tx_bytes,
+            rxBytes: st.rx_bytes,
+            proxyTxPackets: pTxPkts,
+            proxyRxPackets: pRxPkts,
+            proxyTxBytes: pTxBytes,
+            proxyRxBytes: pRxBytes,
+            isRecentlyActive: active,
+            udpIOErrors: st.udp_io_errors,
+            wgHandshakeFailures: st.wg_handshake_failures,
+            proxyErrors: st.socks5_errors
+        )
+        let errStats = EngineErrorStats(
+            wgHandshakeFailures: st.wg_handshake_failures,
+            wgDecryptErrors: st.wg_decrypt_errors,
+            udpIOErrors: st.udp_io_errors,
+            dnsDirectFallbacks: st.dns_direct_fallbacks,
+            dnsDirectTimeouts: st.dns_direct_timeouts,
+            dnsProxyTimeouts: st.dns_proxy_timeouts,
+            tcpPoolDrops: st.tcp_pool_drops,
+            udpNatDrops: st.udp_nat_drops,
+            socks5Errors: st.socks5_errors,
+            ingestDrops: st.ingest_drops,
+            writeQueueDrops: qDrops,
+            writeFlowFailures: fFails,
+            dnsDirectQueries: st.dns_direct_queries,
+            dnsProxyQueries: st.dns_proxy_queries,
+            uptimeMs: st.uptime_ms,
+            lastRxAgeMs: rxAge,
+            txStalled: isProxyTxStalled,
+            txStallDurationMs: isProxyTxStalled ? stallDurationMs : 0
+        )
+        let traffic = TrafficSnapshot(
+            packetsFromSystem: st.packets_from_system,
+            packetsToSystem: st.packets_to_system,
+            rxBytes: st.rx_bytes,
+            txBytes: st.tx_bytes
+        )
+        return MaintenanceStatsSnapshot(
+            health: health,
+            errStats: errStats,
+            traffic: traffic,
+            routingLogVersion: st.routing_log_version
+        )
+    }
+
     func routingLogVersion() -> UInt64 {
         guard let handle = currentEngineHandle() else { return 0 }
         var st = DSVPNV4Stats()
@@ -1114,12 +1256,14 @@ final class RustV4Tunnel: @unchecked Sendable {
 
     func routingLogSnapshot() -> SplitRuleLogSnapshot {
         guard let handle = currentEngineHandle() else { return .empty }
-        var buf = [UInt8](repeating: 0, count: 64 * 1024)
-        let n = buf.withUnsafeMutableBufferPointer { ptr in
-            dsvpn_v4_copy_routing_logs(handle.ptr, ptr.baseAddress, ptr.count)
+        lock.lock()
+        let payload: Data? = routingLogScratch.withUnsafeMutableBufferPointer { ptr in
+            let n = dsvpn_v4_copy_routing_logs(handle.ptr, ptr.baseAddress, ptr.count)
+            guard n > 0, let base = ptr.baseAddress else { return nil }
+            return Data(bytes: base, count: n)
         }
-        guard n > 0 else { return .empty }
-        guard let items = try? JSONDecoder().decode([RustLogItem].self, from: Data(buf.prefix(n))) else {
+        lock.unlock()
+        guard let payload, let items = try? JSONDecoder().decode([RustLogItem].self, from: payload) else {
             return .empty
         }
         var proxyCount = 0
@@ -1171,12 +1315,15 @@ final class RustV4Tunnel: @unchecked Sendable {
 
     func drainErrorLogs() -> [EngineErrorLogEntry] {
         guard let handle = currentEngineHandle() else { return [] }
-        var buf = [UInt8](repeating: 0, count: 16 * 1024)
-        let n = buf.withUnsafeMutableBufferPointer { ptr in
-            dsvpn_v4_copy_error_logs(handle.ptr, ptr.baseAddress, ptr.count)
+        lock.lock()
+        let payload: Data? = errorLogScratch.withUnsafeMutableBufferPointer { ptr in
+            let n = dsvpn_v4_copy_error_logs(handle.ptr, ptr.baseAddress, ptr.count)
+            guard n > 0, let base = ptr.baseAddress else { return nil }
+            return Data(bytes: base, count: n)
         }
-        guard n > 0 else { return [] }
-        let decoded = (try? JSONDecoder().decode([EngineErrorLogEntry].self, from: Data(buf.prefix(n)))) ?? []
+        lock.unlock()
+        guard let payload else { return [] }
+        let decoded = (try? JSONDecoder().decode([EngineErrorLogEntry].self, from: payload)) ?? []
         dsvpn_v4_clear_error_logs(handle.ptr)
         return decoded
     }
@@ -1328,16 +1475,53 @@ final class RustV4Tunnel: @unchecked Sendable {
         return (false, monExp)
     }
 
-    private static func activePhysicalAddressState() -> (hasWifiOrWired: Bool, hasCellular: Bool) {
+    private struct PhysicalInterfaceSnapshot {
+        var hasWifiOrWired: Bool = false
+        var hasCellular: Bool = false
+        var wifiOrWiredIndex: UInt32? = nil
+        var cellularPreferred: UInt32? = nil
+        var cellularAll: Set<UInt32> = []
+    }
+
+    private static func isRoutableIPv6(_ addr: inout in6_addr) -> Bool {
+        withUnsafeBytes(of: &addr) { raw in
+            guard raw.count == 16 else { return false }
+            var allZero = true
+            var prefixZero = true
+            for i in 0..<16 {
+                let b = raw[i]
+                if b != 0 {
+                    allZero = false
+                    if i < 15 { prefixZero = false }
+                }
+            }
+            if allZero { return false }
+            if prefixZero && raw[15] == 1 { return false }
+            if raw[0] == 0xFE && (raw[1] & 0xC0) == 0x80 { return false }
+            return true
+        }
+    }
+
+    /// Single-pass `getifaddrs()` scan collecting active Wi-Fi/wired (`en*`) and primary cellular (`pdp_ip0`)
+    /// routable interfaces without per-address `[UInt8]` heap allocations.
+    private static func scanPhysicalInterfaces() -> PhysicalInterfaceSnapshot {
+        var snap = PhysicalInterfaceSnapshot()
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return (false, false) }
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return snap }
         defer { freeifaddrs(ifaddrPtr) }
-        var hasWifiOrWired = false
-        var hasCellular = false
+
+        let upRunningMask = UInt32(IFF_UP | IFF_RUNNING)
+        var en0Candidate: UInt32?
+        var enIPv4Candidate: UInt32?
+        var enIPv6Candidate: UInt32?
+        var pdp0Candidate: UInt32?
+        var cellIPv4Candidate: UInt32?
+        var cellIPv6Candidate: UInt32?
+
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let cur = ptr {
             let flags = cur.pointee.ifa_flags
-            let isUpRunning = (flags & UInt32(IFF_UP | IFF_RUNNING)) == UInt32(IFF_UP | IFF_RUNNING)
+            let isUpRunning = (flags & upRunningMask) == upRunningMask
             let isLoopback = (flags & UInt32(IFF_LOOPBACK)) != 0
             if isUpRunning && !isLoopback,
                let namePtr = cur.pointee.ifa_name,
@@ -1347,37 +1531,64 @@ final class RustV4Tunnel: @unchecked Sendable {
                 let isWifiOrWiredIf = name.hasPrefix("en")
                 if isCellularIf || isWifiOrWiredIf {
                     let family = Int32(addrPtr.pointee.sa_family)
-                    var routable = false
+                    var isV4Routable = false
+                    var isV6Routable = false
                     if family == AF_INET {
                         var sin = sockaddr_in()
                         memcpy(&sin, addrPtr, MemoryLayout<sockaddr_in>.size)
                         let hostIP = UInt32(bigEndian: sin.sin_addr.s_addr)
                         let firstOctet = (hostIP >> 24) & 0xFF
-                        let secondOctet = (hostIP >> 16) & 0xFF
-                        if hostIP != 0 && firstOctet != 127 && !(firstOctet == 169 && secondOctet == 254) {
-                            routable = true
+                        let top16 = (hostIP >> 16) & 0xFFFF
+                        if hostIP != 0 && firstOctet != 127 && top16 != 0xA9FE {
+                            isV4Routable = true
                         }
                     } else if family == AF_INET6 {
                         var sin6 = sockaddr_in6()
                         memcpy(&sin6, addrPtr, MemoryLayout<sockaddr_in6>.size)
-                        let bytes: [UInt8] = withUnsafeBytes(of: sin6.sin6_addr) { Array($0) }
-                        let isUnspecified = bytes.allSatisfy { $0 == 0 }
-                        let isLoopback6 = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
-                        let isLinkLocal6 = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
-                        if !isUnspecified && !isLoopback6 && !isLinkLocal6 {
-                            routable = true
+                        var a = sin6.sin6_addr
+                        if isRoutableIPv6(&a) {
+                            isV6Routable = true
                         }
                     }
-                    if routable {
-                        if isCellularIf { hasCellular = true }
-                        if isWifiOrWiredIf { hasWifiOrWired = true }
-                        if hasWifiOrWired && hasCellular { break }
+                    if isV4Routable || isV6Routable {
+                        let idx = if_nametoindex(name)
+                        if isWifiOrWiredIf {
+                            snap.hasWifiOrWired = true
+                            if idx > 0 {
+                                if isV4Routable {
+                                    if name == "en0" { en0Candidate = idx }
+                                    enIPv4Candidate = enIPv4Candidate ?? idx
+                                } else {
+                                    if name == "en0" { en0Candidate = en0Candidate ?? idx }
+                                    enIPv6Candidate = enIPv6Candidate ?? idx
+                                }
+                            }
+                        } else if isCellularIf {
+                            snap.hasCellular = true
+                            if idx > 0 {
+                                snap.cellularAll.insert(idx)
+                                if isV4Routable {
+                                    pdp0Candidate = idx
+                                    cellIPv4Candidate = cellIPv4Candidate ?? idx
+                                } else {
+                                    pdp0Candidate = pdp0Candidate ?? idx
+                                    cellIPv6Candidate = cellIPv6Candidate ?? idx
+                                }
+                            }
+                        }
                     }
                 }
             }
             ptr = cur.pointee.ifa_next
         }
-        return (hasWifiOrWired, hasCellular)
+        snap.wifiOrWiredIndex = en0Candidate ?? enIPv4Candidate ?? enIPv6Candidate
+        snap.cellularPreferred = pdp0Candidate ?? cellIPv4Candidate ?? cellIPv6Candidate
+        return snap
+    }
+
+    private static func activePhysicalAddressState() -> (hasWifiOrWired: Bool, hasCellular: Bool) {
+        let snap = scanPhysicalInterfaces()
+        return (snap.hasWifiOrWired, snap.hasCellular)
     }
 
     private func currentDispatchedIfIndex() -> UInt32 {
@@ -1406,143 +1617,38 @@ final class RustV4Tunnel: @unchecked Sendable {
         lock.unlock()
         let providerExpensive: Bool? = (provider?.defaultPath?.status == .satisfied) ? provider?.defaultPath?.isExpensive : nil
         let expensive = isExpensive ?? providerExpensive ?? physicalNetworkStatus().isExpensive
+        let ifaces = Self.scanPhysicalInterfaces()
         if expensive {
-            if monExpensive && monUsesWifi && !monUsesCell && wifiIdx > 0 && Self.activeWifiOrWiredInterfaceIndex() != nil {
+            if monExpensive && monUsesWifi && !monUsesCell && wifiIdx > 0 && ifaces.wifiOrWiredIndex != nil {
                 return wifiIdx
             }
-            let liveCell = Self.liveCellularInterfaces()
-            if cellIdx > 0 && liveCell.all.contains(cellIdx) { return cellIdx }
-            if let preferred = liveCell.preferred { return preferred }
+            if cellIdx > 0 && ifaces.cellularAll.contains(cellIdx) { return cellIdx }
+            if let preferred = ifaces.cellularPreferred { return preferred }
             if activeIdx > 0 && activeIdx != cellIdx { return activeIdx }
             return 0
         } else {
-            let liveWifiOrWired = Self.activeWifiOrWiredInterfaceIndex()
+            let liveWifiOrWired = ifaces.wifiOrWiredIndex
             if monUsesWifi && wifiIdx > 0 && liveWifiOrWired != nil { return wifiIdx }
             if activeIdx > 0 && activeIdx != cellIdx && liveWifiOrWired != nil { return activeIdx }
             if let liveWifiOrWired { return liveWifiOrWired }
             if otherIdx > 0 && otherIdx != cellIdx { return otherIdx }
-            let liveCell = Self.liveCellularInterfaces()
-            if cellIdx > 0 && liveCell.all.contains(cellIdx) { return cellIdx }
-            if let preferred = liveCell.preferred { return preferred }
+            if cellIdx > 0 && ifaces.cellularAll.contains(cellIdx) { return cellIdx }
+            if let preferred = ifaces.cellularPreferred { return preferred }
             return 0
         }
     }
 
-    /// Finds an active Wi-Fi/wired `en*` interface that is UP, RUNNING, and holds a routable IPv4/IPv6 address.
-    /// Prevents falling back to a stale `en0` index when Wi-Fi is turned off.
     private static func activeWifiOrWiredInterfaceIndex() -> UInt32? {
-        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return nil }
-        defer { freeifaddrs(ifaddrPtr) }
-        var en0Candidate: UInt32?
-        var ipv4Candidate: UInt32?
-        var ipv6Candidate: UInt32?
-        var ptr: UnsafeMutablePointer<ifaddrs>? = first
-        while let current = ptr {
-            let flags = current.pointee.ifa_flags
-            let upRunningMask = UInt32(IFF_UP | IFF_RUNNING)
-            let isUpRunning = (flags & upRunningMask) == upRunningMask
-            if isUpRunning,
-               let namePtr = current.pointee.ifa_name,
-               let addr = current.pointee.ifa_addr {
-                let name = String(cString: namePtr)
-                if name.hasPrefix("en") {
-                    let family = Int32(addr.pointee.sa_family)
-                    if family == AF_INET {
-                        var sin = sockaddr_in(); memcpy(&sin, addr, MemoryLayout<sockaddr_in>.size)
-                        let hostIP = UInt32(bigEndian: sin.sin_addr.s_addr)
-                        let firstOctet = (hostIP >> 24) & 0xFF
-                        let top16 = (hostIP >> 16) & 0xFFFF
-                        let isUsableV4 = hostIP != 0 && firstOctet != 127 && top16 != 0xA9FE
-                        if isUsableV4 {
-                            let idx = if_nametoindex(name)
-                            if idx > 0 {
-                                if name == "en0" { en0Candidate = idx }
-                                ipv4Candidate = ipv4Candidate ?? idx
-                            }
-                        }
-                    } else if family == AF_INET6 {
-                        var sin6 = sockaddr_in6(); memcpy(&sin6, addr, MemoryLayout<sockaddr_in6>.size)
-                        var a = sin6.sin6_addr
-                        let bytes = withUnsafeBytes(of: &a) { Array($0) }
-                        let isUnspecified = bytes.allSatisfy { $0 == 0 }
-                        let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes.last == 1
-                        let isLinkLocal = bytes.count >= 2 && bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
-                        if !isUnspecified && !isLoopback && !isLinkLocal {
-                            let idx = if_nametoindex(name)
-                            if idx > 0 {
-                                if name == "en0" { en0Candidate = en0Candidate ?? idx }
-                                ipv6Candidate = ipv6Candidate ?? idx
-                            }
-                        }
-                    }
-                }
-            }
-            ptr = current.pointee.ifa_next
-        }
-        return en0Candidate ?? ipv4Candidate ?? ipv6Candidate
+        scanPhysicalInterfaces().wifiOrWiredIndex
     }
 
-    /// Finds the active primary cellular data interface (`pdp_ip0`, excluding auxiliary IMS/VoLTE
-    /// `pdp_ip1+` contexts that have no public internet route) that is UP+RUNNING with a routable IP.
     private static func liveCellularInterfaces() -> (preferred: UInt32?, all: Set<UInt32>) {
-        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return (nil, []) }
-        defer { freeifaddrs(ifaddrPtr) }
-        var pdp0Candidate: UInt32?
-        var ipv4Candidate: UInt32?
-        var ipv6Candidate: UInt32?
-        var allLive = Set<UInt32>()
-        var ptr: UnsafeMutablePointer<ifaddrs>? = first
-        while let current = ptr {
-            let flags = current.pointee.ifa_flags
-            let upRunningMask = UInt32(IFF_UP | IFF_RUNNING)
-            let isUpRunning = (flags & upRunningMask) == upRunningMask
-            if isUpRunning,
-               let namePtr = current.pointee.ifa_name,
-               let addr = current.pointee.ifa_addr {
-                let name = String(cString: namePtr)
-                if name == "pdp_ip0" {
-                    let family = Int32(addr.pointee.sa_family)
-                    if family == AF_INET {
-                        var sin = sockaddr_in(); memcpy(&sin, addr, MemoryLayout<sockaddr_in>.size)
-                        let hostIP = UInt32(bigEndian: sin.sin_addr.s_addr)
-                        let firstOctet = (hostIP >> 24) & 0xFF
-                        let top16 = (hostIP >> 16) & 0xFFFF
-                        let isUsableV4 = hostIP != 0 && firstOctet != 127 && top16 != 0xA9FE
-                        if isUsableV4 {
-                            let idx = if_nametoindex(name)
-                            if idx > 0 {
-                                allLive.insert(idx)
-                                if name == "pdp_ip0" { pdp0Candidate = idx }
-                                ipv4Candidate = ipv4Candidate ?? idx
-                            }
-                        }
-                    } else if family == AF_INET6 {
-                        var sin6 = sockaddr_in6(); memcpy(&sin6, addr, MemoryLayout<sockaddr_in6>.size)
-                        var a = sin6.sin6_addr
-                        let bytes = withUnsafeBytes(of: &a) { Array($0) }
-                        let isUnspecified = bytes.allSatisfy { $0 == 0 }
-                        let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes.last == 1
-                        let isLinkLocal = bytes.count >= 2 && bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
-                        if !isUnspecified && !isLoopback && !isLinkLocal {
-                            let idx = if_nametoindex(name)
-                            if idx > 0 {
-                                allLive.insert(idx)
-                                if name == "pdp_ip0" { pdp0Candidate = pdp0Candidate ?? idx }
-                                ipv6Candidate = ipv6Candidate ?? idx
-                            }
-                        }
-                    }
-                }
-            }
-            ptr = current.pointee.ifa_next
-        }
-        return (pdp0Candidate ?? ipv4Candidate ?? ipv6Candidate, allLive)
+        let snap = scanPhysicalInterfaces()
+        return (snap.cellularPreferred, snap.cellularAll)
     }
 
     private static func activeCellularInterfaceIndex() -> UInt32? {
-        liveCellularInterfaces().preferred
+        scanPhysicalInterfaces().cellularPreferred
     }
 
     private func buildConfigJSON(endpoint: WARPEndpoint, account: WARPAccount, preferences overridePreferences: UserSettings? = nil) throws -> String {

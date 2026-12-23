@@ -166,6 +166,7 @@ extension VPNModel {
                     try? FileManager.default.removeItem(at: container.appendingPathComponent(sub))
                 }
             }
+            PoPBaselineStore().deleteAll()
             self.cache = nil
             self.endpoints = []
             self.results = [:]
@@ -236,7 +237,7 @@ extension VPNModel {
                     // so a same-key WireGuard handshake never invalidates the live session counter.
                     let activeWARPEndpointID = (runtimeState?.target?.isGLaDOS == true) ? nil : runtimeState?.endpoint.id
                     let allNodes = cached.results.map(\.endpoint).filter { $0.id != activeWARPEndpointID }
-                    await self.showLatencyWave(allNodes)
+                    self.showLatencyWave(allNodes)
                     let matches = try await FastHandshakeScreener.screen(
                         endpoints: allNodes,
                         account: account,
@@ -246,9 +247,10 @@ extension VPNModel {
                         awgI1Preset: configuration.awgI1Preset
                     )
                     udpMatchesByID = Dictionary(matches.map { ($0.endpoint.id, $0) }, uniquingKeysWith: { _, latest in latest })
-                    for ep in allNodes {
-                        try await self.recordLatency(endpoint: ep, delay: udpMatchesByID[ep.id]?.rttMS ?? -1, location: nil, cache: cached)
+                    let batch: [(WARPEndpoint, Int, ConnectionLocation?)] = allNodes.map { ep in
+                        (ep, udpMatchesByID[ep.id]?.rttMS ?? -1, nil)
                     }
+                    try self.recordLatencies(batch, cache: cached)
                 } else {
                     try await EndpointProbe.measureLatency(nodes: cached.results.map(\.endpoint), account: account, settings: configuration,
                         started: { wave in await self.showLatencyWave(wave) },
@@ -352,18 +354,25 @@ extension VPNModel {
         message = "延迟测试"
     }
     func recordLatency(endpoint: WARPEndpoint, delay: Int, location: ConnectionLocation? = nil, cache: NodeCache) throws {
+        try recordLatencies([(endpoint, delay, location)], cache: cache)
+    }
+
+    func recordLatencies(_ entries: [(WARPEndpoint, Int, ConnectionLocation?)], cache: NodeCache) throws {
         try Task.checkCancellation()
-        testingNodeIDs.remove(endpoint.id)
-        if let location { nodeLocations[endpoint.id] = location }
-        let existing = measurements[endpoint.id]
-        measurements[endpoint.id] = NodeMeasurement(
-            latencyMS: delay,
-            exitCountry: location?.country ?? existing?.exitCountry,
-            exitColo: location?.colo ?? existing?.exitColo,
-            exitIP: location?.ip ?? existing?.exitIP
-        )
+        guard !entries.isEmpty else { return }
+        for (endpoint, delay, location) in entries {
+            testingNodeIDs.remove(endpoint.id)
+            if let location { nodeLocations[endpoint.id] = location }
+            let existing = measurements[endpoint.id]
+            measurements[endpoint.id] = NodeMeasurement(
+                latencyMS: delay,
+                exitCountry: location?.country ?? existing?.exitCountry,
+                exitColo: location?.colo ?? existing?.exitColo,
+                exitIP: location?.ip ?? existing?.exitIP
+            )
+            Diagnostics.record("cached latency \(endpoint.id) value=\(delay)", process: "app")
+        }
         try NodeMeasurementStore().save(measurements, for: cache)
-        Diagnostics.record("cached latency \(endpoint.id) value=\(delay)", process: "app")
     }
 
     func location(for endpoint: WARPEndpoint) -> ConnectionLocation? {
@@ -1152,17 +1161,29 @@ extension VPNModel {
         let iface = connected ? currentPhysicalInterface : nil
         Diagnostics.record("pop-discovery started protocol=\(account.kind.rawValue) family=\(probeSettings.addressFamily.rawValue) bound=\(iface ?? "default")", process: "app")
         let discoveredCount = LockedBox<Int>(0)
+        let discoveredBuckets = LockedBox<[String: (minMS: Int, maxMS: Int, endpoints: Set<String>)]>([:])
         do {
             try await EndpointProbe.discoverPoPs(
                 account: account,
                 settings: probeSettings,
                 bindInterface: iface
             ) { [weak self] done, total, sample in
+                let model = self
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let model else { return }
                     if let (ep, ms, loc) = sample {
                         discoveredCount.withLock { $0 += 1 }
-                        self.measurements[ep.id] = NodeMeasurement(
+                        let colo = loc.colo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                        if colo.count == 3, ms > 0 {
+                            discoveredBuckets.withLock { map in
+                                var entry = map[colo] ?? (minMS: ms, maxMS: ms, endpoints: [])
+                                entry.minMS = min(entry.minMS, ms)
+                                entry.maxMS = max(entry.maxMS, ms)
+                                entry.endpoints.insert(ep.id)
+                                map[colo] = entry
+                            }
+                        }
+                        model.measurements[ep.id] = NodeMeasurement(
                             latencyMS: ms,
                             exitCountry: loc.country,
                             exitColo: loc.colo,
@@ -1171,6 +1192,24 @@ extension VPNModel {
                     }
                     onProgress(done, total)
                 }
+            }
+            let freshBuckets = discoveredBuckets.get()
+            if !freshBuckets.isEmpty {
+                var summaries: [String: UserSettings.PoPLatencySummary] = [:]
+                for (code, bucket) in freshBuckets {
+                    summaries[code] = UserSettings.PoPLatencySummary(
+                        code: code,
+                        minLatencyMS: bucket.minMS,
+                        maxLatencyMS: bucket.maxMS,
+                        nodeCount: max(1, bucket.endpoints.count)
+                    )
+                }
+                try? PoPBaselineStore().save(
+                    summaries,
+                    kind: account.kind,
+                    family: probeSettings.addressFamily,
+                    accountFingerprint: account.fingerprint
+                )
             }
             Diagnostics.record("pop-discovery completed protocol=\(account.kind.rawValue) samples=\(discoveredCount.get())", process: "app")
             return nil

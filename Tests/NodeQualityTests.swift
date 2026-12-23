@@ -305,4 +305,32 @@ final class NodeQualityTests: XCTestCase {
         let clamped = UserSettings.PoPLatencySummary(code: "HKG", minLatencyMS: 120, maxLatencyMS: 80, nodeCount: 2)
         XCTAssertEqual(clamped.maxLatencyMS, 120)
     }
+
+    func testPoPBaselineStoreRoundTripTTLAndFingerprintScope() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("pop-baseline-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let store = PoPBaselineStore(root: tmp)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let input: [String: UserSettings.PoPLatencySummary] = [
+            "SIN": .init(code: "SIN", minLatencyMS: 72, maxLatencyMS: 118, nodeCount: 4),
+            "LAX": .init(code: "LAX", minLatencyMS: 245, maxLatencyMS: 310, nodeCount: 2)
+        ]
+        try store.save(input, kind: .wg, family: .ipv4, accountFingerprint: "fp-a", now: now)
+
+        // Fresh load with matching fingerprint succeeds
+        let loaded = store.load(kind: .wg, family: .ipv4, accountFingerprint: "fp-a", now: now.addingTimeInterval(3600))
+        XCTAssertEqual(loaded, input)
+
+        // Mismatched fingerprint returns empty
+        XCTAssertTrue(store.load(kind: .wg, family: .ipv4, accountFingerprint: "fp-b", now: now.addingTimeInterval(3600)).isEmpty)
+
+        // Expired (>24h) returns empty
+        XCTAssertTrue(store.load(kind: .wg, family: .ipv4, accountFingerprint: "fp-a", now: now.addingTimeInterval(PoPBaselineStore.ttl + 1)).isEmpty)
+
+        // deleteAll clears persisted sidecar
+        store.deleteAll()
+        XCTAssertTrue(store.load(kind: .wg, family: .ipv4, accountFingerprint: "fp-a", now: now.addingTimeInterval(10)).isEmpty)
+    }
 }

@@ -205,6 +205,7 @@ struct PoPPickerSheet: View {
     @State private var probeError: String? = nil
     @State private var probeTask: Task<Void, Never>? = nil
     @State private var activeProbeID: UUID? = nil
+    @State private var frozenOrderByGroup: [String: [String]] = [:]
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
@@ -307,7 +308,7 @@ struct PoPPickerSheet: View {
         mode == .preferred ? summary.minLatencyMS : summary.maxLatencyMS
     }
 
-    private func sortedItems(for group: UserSettings.PoPGroup) -> [UserSettings.PoPItem] {
+    private func computeSortedItems(for group: UserSettings.PoPGroup) -> [UserSettings.PoPItem] {
         group.items.enumerated().sorted { lhs, rhs in
             let lMs = summaries[lhs.element.code].map { displayLatencyMS(for: $0) }
             let rMs = summaries[rhs.element.code].map { displayLatencyMS(for: $0) }
@@ -325,22 +326,26 @@ struct PoPPickerSheet: View {
         }.map(\.element)
     }
 
+    private func sortedItems(for group: UserSettings.PoPGroup) -> [UserSettings.PoPItem] {
+        if probing, let frozen = frozenOrderByGroup[group.id] {
+            let rank = Dictionary(uniqueKeysWithValues: frozen.enumerated().map { ($0.element, $0.offset) })
+            return group.items.sorted { (rank[$0.code] ?? Int.max) < (rank[$1.code] ?? Int.max) }
+        }
+        return computeSortedItems(for: group)
+    }
+
     private func toggle(code: String) {
         if mode == .preferred {
             if preferredSet.contains(code) {
-                DSHaptics.selection()
                 preferredSet.remove(code)
             } else if preferredSet.count < 24 {
-                DSHaptics.selection()
                 preferredSet.insert(code)
                 excludedSet.remove(code)
             }
         } else {
             if excludedSet.contains(code) {
-                DSHaptics.selection()
                 excludedSet.remove(code)
             } else if excludedSet.count < 24 {
-                DSHaptics.selection()
                 excludedSet.insert(code)
                 preferredSet.remove(code)
             }
@@ -348,7 +353,6 @@ struct PoPPickerSheet: View {
     }
 
     private func applyQuickSelect(_ targets: [String]) {
-        DSHaptics.selection()
         let picked = Set(targets)
         if mode == .preferred {
             preferredSet = picked
@@ -360,7 +364,6 @@ struct PoPPickerSheet: View {
     }
 
     private func clearCurrentMode() {
-        DSHaptics.selection()
         if mode == .preferred {
             preferredSet.removeAll()
         } else {
@@ -370,7 +373,11 @@ struct PoPPickerSheet: View {
 
     private func startRefresh() {
         guard !probing, let onRefresh else { return }
-        DSHaptics.selection()
+        var snapshot: [String: [String]] = [:]
+        for group in UserSettings.PoPCatalog.groups {
+            snapshot[group.id] = computeSortedItems(for: group).map(\.code)
+        }
+        frozenOrderByGroup = snapshot
         probeError = nil
         probing = true
         probeCompleted = 0
@@ -390,24 +397,24 @@ struct PoPPickerSheet: View {
             await MainActor.run {
                 guard !Task.isCancelled, self.activeProbeID == runID else { return }
                 self.probing = false
+                self.frozenOrderByGroup.removeAll()
                 self.probeTask = nil
                 self.activeProbeID = nil
                 if let err, !err.isEmpty {
                     self.probeError = err
                 } else {
                     self.lastRefreshedAt = Date()
-                    DSHaptics.success()
                 }
             }
         }
     }
 
     private func stopRefresh() {
-        DSHaptics.selection()
         activeProbeID = nil
         probeTask?.cancel()
         probeTask = nil
         probing = false
+        frozenOrderByGroup.removeAll()
     }
 
     var body: some View {
@@ -559,7 +566,7 @@ struct PoPPickerSheet: View {
         let isActive = mode == target
         Button {
             guard mode != target else { return }
-            DSHaptics.selection()
+            frozenOrderByGroup.removeAll()
             withAnimation(.snappy(duration: 0.22)) {
                 mode = target
             }
