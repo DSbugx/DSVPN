@@ -1420,3 +1420,12 @@
 "排除节点" = "حذف‌شده";
 "避开" = "پرهیز از";
 "地" = "مرکز";
+"自动推荐 · Cloudflare 安全" = "توصیه‌شده · Cloudflare امن";
+"Cloudflare 安全" = "Cloudflare امن";
+"极速低延迟 · 恶意域名拦截" = "تاخیر بسیار کم · مسدودسازی بدافزار";
+"Cloudflare 标准加密" = "Cloudflare رمزنگاری استاندارد";
+"Cloudflare 标准" = "Cloudflare استاندارد";
+"Control D 去广告加密" = "Control D رمزنگاری (ضدتبلیغ)";
+"Control D 去广告" = "Control D ضدتبلیغ";
+"Quad9 无日志加密" = "Quad9 رمزنگاری بدون گزارش";
+"自动极速加密 (Cloudflare 安全)" = "رمزنگاری خودکار سریع (Cloudflare امن)";

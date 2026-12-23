@@ -438,7 +438,7 @@ enum TunnelNetworkSettings {
         }
         if preferences.privacyMode != .off {
             return preferences.addressFamily == .ipv6
-                ? ["9.9.9.9", "2620:fe::fe"]
+                ? UserSettings.defaultProxyDoHBootstrapIPv6s
                 : UserSettings.defaultProxyDoHBootstrapIPs
         }
         return preferences.addressFamily == .ipv6
@@ -770,10 +770,10 @@ enum TunnelNetworkSettings {
 
     private static func makeDefaultPrivacyFallbackDNS(fallbackServers: [String], addressFamily: IPAddressFamily) -> NEDNSSettings {
         if let defaultDoH = URL(string: UserSettings.defaultProxyDoHURL) {
-            // Always pair Quad9's DoH serverURL with Quad9's own bootstrap IPs so TLS SNI/cert verification
+            // Always pair the default DoH serverURL with its own bootstrap IPs so TLS SNI/cert verification
             // never mismatches when the user configured a plaintext custom IP (e.g. 8.8.8.8) in Global + Strict mode.
-            let quad9Servers = addressFamily == .ipv6 ? ["9.9.9.9", "2620:fe::fe"] : UserSettings.defaultProxyDoHBootstrapIPs
-            let doh = NEDNSOverHTTPSSettings(servers: quad9Servers)
+            let defaultServers = addressFamily == .ipv6 ? UserSettings.defaultProxyDoHBootstrapIPv6s : UserSettings.defaultProxyDoHBootstrapIPs
+            let doh = NEDNSOverHTTPSSettings(servers: defaultServers)
             doh.serverURL = defaultDoH
             doh.matchDomains = [""]
             doh.matchDomainsNoSearch = true

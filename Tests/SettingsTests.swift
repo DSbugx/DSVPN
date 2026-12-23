@@ -331,11 +331,44 @@ final class SettingsTests: XCTestCase {
 
     func testInTunnelDoTEndpointMapping() {
         var settings = UserSettings()
-        XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().ip, "9.9.9.9")
+        XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().ip, "1.1.1.2")
+        XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().sni, "security.cloudflare-dns.com")
         XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().port, 853)
         settings.customDNS = "https://dns.google/dns-query"
         XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().ip, "8.8.8.8")
         XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().sni, "dns.google")
+    }
+
+    func testDefaultDNSCloudflareSecurityAndLegacyQuad9Migration() throws {
+        let fresh = UserSettings()
+        XCTAssertEqual(fresh.selectedDNSID, UserSettings.defaultDNSID)
+        XCTAssertEqual(UserSettings.defaultProxyDoHURL, "https://security.cloudflare-dns.com/dns-query")
+        XCTAssertEqual(UserSettings.defaultProxyDoHBootstrapIPs, ["1.1.1.2", "1.0.0.2"])
+
+        // Legacy default ("quad9" with empty customDNS) migrates cleanly to the new Cloudflare Security default.
+        let legacyDefaultJSON = Data(#"{"selectedDNSID":"quad9","customDNS":""}"#.utf8)
+        let migrated = try JSONDecoder().decode(UserSettings.self, from: legacyDefaultJSON)
+        XCTAssertEqual(migrated.selectedDNSID, UserSettings.defaultDNSID)
+
+        // Explicit Quad9 selection is preserved and keeps its own Quad9 bootstrap IPs.
+        let explicitQuad9JSON = Data(#"{"selectedDNSID":"quad9","customDNS":"https://dns.quad9.net/dns-query"}"#.utf8)
+        let explicitQuad9 = try JSONDecoder().decode(UserSettings.self, from: explicitQuad9JSON)
+        XCTAssertEqual(explicitQuad9.selectedDNSID, "quad9")
+        XCTAssertEqual(explicitQuad9.resolvedCustomDNSBootstrapIPs(resolver: nil), ["9.9.9.9", "149.112.112.112"])
+
+        // All built-in preset DoH URLs must resolve hardcoded bootstrap IPs without external lookup.
+        for presetURL in [
+            "https://security.cloudflare-dns.com/dns-query",
+            "https://cloudflare-dns.com/dns-query",
+            "https://dns.adguard-dns.com/dns-query",
+            "https://freedns.controld.com/p2",
+            "https://dns.quad9.net/dns-query",
+            "https://dns.google/dns-query"
+        ] {
+            var s = UserSettings()
+            s.customDNS = presetURL
+            XCTAssertFalse(s.resolvedCustomDNSBootstrapIPs(resolver: nil).isEmpty, "Missing bootstrap IP for \(presetURL)")
+        }
     }
 
     func testAnyTLSQUICPolicyDefaultLegacyFallbackAndRoundTrip() throws {

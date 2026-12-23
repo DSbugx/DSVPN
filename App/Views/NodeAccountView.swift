@@ -645,8 +645,11 @@ struct ResolverSettingsView: View {
     }
 
     private static let presets: [Preset] = [
-        Preset(id: "quad9", title: "自动推荐 · Quad9 无日志", shortTitle: "Quad9 无日志", subtitle: "瑞士无日志加密解析", icon: "shield.fill", tint: DSTheme.sapphire, value: ""),
+        Preset(id: UserSettings.defaultDNSID, title: "自动推荐 · Cloudflare 安全", shortTitle: "Cloudflare 安全", subtitle: "极速低延迟 · 恶意域名拦截", icon: "bolt.shield.fill", tint: DSTheme.sapphire, value: ""),
+        Preset(id: "cloudflare", title: "Cloudflare 标准加密", shortTitle: "Cloudflare 标准", subtitle: "cloudflare-dns.com", icon: "bolt.fill", tint: .orange, value: "https://cloudflare-dns.com/dns-query"),
         Preset(id: "adguard", title: "AdGuard 去广告加密", shortTitle: "AdGuard 去广告", subtitle: "dns.adguard-dns.com", icon: "checkmark.shield.fill", tint: DSTheme.emerald, value: "https://dns.adguard-dns.com/dns-query"),
+        Preset(id: "controld", title: "Control D 去广告加密", shortTitle: "Control D 去广告", subtitle: "freedns.controld.com/p2", icon: "shield.lefthalf.filled", tint: .indigo, value: "https://freedns.controld.com/p2"),
+        Preset(id: "quad9", title: "Quad9 无日志加密", shortTitle: "Quad9 无日志", subtitle: "瑞士无日志加密解析", icon: "shield.fill", tint: .blue, value: "https://dns.quad9.net/dns-query"),
         Preset(id: "google", title: "Google 加密解析", shortTitle: "Google 加密解析", subtitle: "dns.google", icon: "network", tint: .teal, value: "https://dns.google/dns-query")
     ]
 
@@ -685,7 +688,7 @@ struct ResolverSettingsView: View {
         if model.settings.customDNSEntries.contains(where: { $0.id.uuidString == id }) { return id }
         let trimmed = model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines)
         if let preset = Self.presets.first(where: { $0.value == trimmed }) { return preset.id }
-        return "quad9"
+        return UserSettings.defaultDNSID
     }
 
     private var activeProxySummary: String {
@@ -700,7 +703,7 @@ struct ResolverSettingsView: View {
                 return entry.name
             }
         }
-        return t("Quad9 无日志")
+        return t("Cloudflare 安全")
     }
 
     private var activeDirectSummary: String {
@@ -1162,7 +1165,7 @@ struct ResolverSettingsView: View {
         var next = model.settings
         next.customDNSEntries.removeAll { $0.id == entry.id }
         if next.selectedDNSID == entry.id.uuidString {
-            next.selectedDNSID = "quad9"
+            next.selectedDNSID = UserSettings.defaultDNSID
             next.customDNS = ""
         }
         apply(next)

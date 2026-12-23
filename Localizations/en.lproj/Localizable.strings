@@ -1424,3 +1424,12 @@
 "排除节点" = "Excluded";
 "避开" = "Avoid";
 "地" = "PoPs";
+"自动推荐 · Cloudflare 安全" = "Recommended · Cloudflare Security";
+"Cloudflare 安全" = "Cloudflare Security";
+"极速低延迟 · 恶意域名拦截" = "Ultra-low latency · Malware blocking";
+"Cloudflare 标准加密" = "Cloudflare Standard Encrypted";
+"Cloudflare 标准" = "Cloudflare Standard";
+"Control D 去广告加密" = "Control D Encrypted (Ad-Blocking)";
+"Control D 去广告" = "Control D AdBlock";
+"Quad9 无日志加密" = "Quad9 No-Log Encrypted";
+"自动极速加密 (Cloudflare 安全)" = "Auto Fast Encrypted (Cloudflare Security)";

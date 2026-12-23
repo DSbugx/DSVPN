@@ -151,8 +151,10 @@ struct UserSettings: Codable, Equatable, Sendable {
     static let defaultCacheDays = 7
     static let validCacheDays = 1...36_500
     static let secondsPerDay: TimeInterval = 86_400
-    static let defaultProxyDoHURL = "https://dns.quad9.net/dns-query"
-    static let defaultProxyDoHBootstrapIPs = ["9.9.9.9", "149.112.112.112"]
+    static let defaultDNSID = "cloudflare-security"
+    static let defaultProxyDoHURL = "https://security.cloudflare-dns.com/dns-query"
+    static let defaultProxyDoHBootstrapIPs = ["1.1.1.2", "1.0.0.2"]
+    static let defaultProxyDoHBootstrapIPv6s = ["1.1.1.2", "2606:4700:4700::1112"]
 
     var protocolPreference: ProtocolPreference = .auto
     var tunnelProtocol: WARPProtocol = .awg
@@ -180,7 +182,7 @@ struct UserSettings: Codable, Equatable, Sendable {
     var customDirectDNS: String = ""
     /// Automatic DoH-443 escape when port 53 (UDP+TCP) is blocked or repeatedly times out on the physical network.
     var directDNSPort53Escape: Bool = true
-    var selectedDNSID: String = "quad9"
+    var selectedDNSID: String = Self.defaultDNSID
     var privacyMode: PrivacyProtectionMode = .standard
     var accountMode: AccountMode = .auto
     var doNotSetDNS = false
@@ -490,14 +492,28 @@ struct UserSettings: Codable, Equatable, Sendable {
         customDNSEntries = try c.decodeIfPresent([CustomDNSEntry].self, forKey: .customDNSEntries) ?? []
         customDirectDNS = try c.decodeIfPresent(String.self, forKey: .customDirectDNS) ?? ""
         directDNSPort53Escape = try c.decodeIfPresent(Bool.self, forKey: .directDNSPort53Escape) ?? true
+        let trimmedCustomDNS = customDNS.trimmingCharacters(in: .whitespacesAndNewlines)
         if let decodedDNSID = try c.decodeIfPresent(String.self, forKey: .selectedDNSID), !decodedDNSID.isEmpty {
-            selectedDNSID = decodedDNSID
+            // Migrate legacy default selection ("quad9" with empty customDNS) to the new Cloudflare Security default
+            // so UI state and runtime defaultProxyDoHURL remain strictly aligned.
+            if decodedDNSID == "quad9" && trimmedCustomDNS.isEmpty {
+                selectedDNSID = Self.defaultDNSID
+            } else {
+                selectedDNSID = decodedDNSID
+            }
         } else {
-            let trimmed = customDNS.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                selectedDNSID = "quad9"
+            let trimmed = trimmedCustomDNS
+            if trimmed.isEmpty || trimmed == "https://security.cloudflare-dns.com/dns-query" {
+                selectedDNSID = Self.defaultDNSID
+                if trimmed == "https://security.cloudflare-dns.com/dns-query" { customDNS = "" }
+            } else if trimmed == "https://cloudflare-dns.com/dns-query" {
+                selectedDNSID = "cloudflare"
             } else if trimmed == "https://dns.adguard-dns.com/dns-query" {
                 selectedDNSID = "adguard"
+            } else if trimmed == "https://freedns.controld.com/p2" {
+                selectedDNSID = "controld"
+            } else if trimmed == "https://dns.quad9.net/dns-query" {
+                selectedDNSID = "quad9"
             } else if trimmed == "https://dns.google/dns-query" {
                 selectedDNSID = "google"
             } else {
@@ -784,7 +800,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         }
         guard let host = encryptedHost, !host.isEmpty else { return [] }
         let knownV4: [String: [String]] = [
-            "dns.quad9.net": Self.defaultProxyDoHBootstrapIPs,
+            "dns.quad9.net": ["9.9.9.9", "149.112.112.112"],
             "dns9.quad9.net": ["9.9.9.9", "149.112.112.9"],
             "dns10.quad9.net": ["9.9.9.10", "149.112.112.10"],
             "dns11.quad9.net": ["9.9.9.11", "149.112.112.11"],
@@ -895,7 +911,7 @@ struct UserSettings: Codable, Equatable, Sendable {
                 return (ip, cleanHost, port)
             }
         }
-        return ("9.9.9.9", "dns.quad9.net", 853)
+        return ("1.1.1.2", "security.cloudflare-dns.com", 853)
     }
 }
 
