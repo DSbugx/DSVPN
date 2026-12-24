@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "8.5.3")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "8.5.5")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -758,6 +758,42 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertTrue(StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: 293_000, lastTxActivityMs: 10_000))
         XCTAssertFalse(StallIdleGapPolicy.shouldResetStaleAnchor(nowSeconds: 120.0, lastTxActivitySeconds: 95.0))
         XCTAssertTrue(StallIdleGapPolicy.shouldResetStaleAnchor(nowSeconds: 380.0, lastTxActivitySeconds: 95.0))
+    }
+
+    func testProxyTxStallTrackerClearsIdleLatchAfterQuietPeriod() {
+        var tracker = ProxyTxStallTracker()
+        // Baseline with active RX
+        var s = tracker.update(uptimeMs: 10_000, proxyTxPkts: 100, proxyRxPkts: 200, sleeping: false)
+        XCTAssertFalse(s.isStalled)
+
+        // Burst of 10 proxy TX packets with no RX triggers stall at +16s
+        _ = tracker.update(uptimeMs: 20_000, proxyTxPkts: 104, proxyRxPkts: 200, sleeping: false)
+        _ = tracker.update(uptimeMs: 30_000, proxyTxPkts: 110, proxyRxPkts: 200, sleeping: false)
+        s = tracker.update(uptimeMs: 36_000, proxyTxPkts: 110, proxyRxPkts: 200, sleeping: false)
+        XCTAssertTrue(s.isStalled)
+        XCTAssertEqual(s.durationMs, 16_000)
+
+        // While TX stays active, stall remains latched
+        s = tracker.update(uptimeMs: 55_000, proxyTxPkts: 112, proxyRxPkts: 200, sleeping: false)
+        XCTAssertTrue(s.isStalled)
+        XCTAssertEqual(s.durationMs, 35_000)
+
+        // After >30s of zero new proxy TX (device idle), phantom stall latch must clear instead of ticking to 376s
+        s = tracker.update(uptimeMs: 90_000, proxyTxPkts: 112, proxyRxPkts: 200, sleeping: false)
+        XCTAssertFalse(s.isStalled)
+        XCTAssertEqual(s.durationMs, 0)
+
+        // A new TX burst after idle starts a fresh anchor (does not inherit old 20_000ms anchor)
+        s = tracker.update(uptimeMs: 100_000, proxyTxPkts: 122, proxyRxPkts: 200, sleeping: false)
+        XCTAssertFalse(s.isStalled)
+        s = tracker.update(uptimeMs: 116_000, proxyTxPkts: 122, proxyRxPkts: 200, sleeping: false)
+        XCTAssertTrue(s.isStalled)
+        XCTAssertEqual(s.durationMs, 16_000)
+
+        // Any proxy RX immediately clears stall
+        s = tracker.update(uptimeMs: 117_000, proxyTxPkts: 122, proxyRxPkts: 201, sleeping: false)
+        XCTAssertFalse(s.isStalled)
+        XCTAssertEqual(s.durationMs, 0)
     }
 
     func testRestoredTunnelFastPathPolicyEnforcesProxyHealthAndGuards() {

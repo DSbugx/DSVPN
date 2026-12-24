@@ -1174,6 +1174,89 @@ enum StallIdleGapPolicy {
     }
 }
 
+/// Unified, testable proxy-TX stall state machine shared by `RustV4Tunnel.errorStats()`
+/// and `RustV4Tunnel.maintenanceStatsSnapshot()`.
+/// Clears any stale anchor unconditionally once TX stays silent past `StallIdleGapPolicy.maxIdleGapMs`
+/// (matching PacketTunnelProvider's watchdog idle-gap semantics so a finished background burst can
+/// never latch `tx_stall` indefinitely while the tunnel is idle).
+struct ProxyTxStallTracker: Equatable, Sendable {
+    static let minTxDeltaPackets: UInt64 = 8
+    static let minStallDurationMs: UInt64 = 15_000
+
+    struct Sample: Equatable, Sendable {
+        let isStalled: Bool
+        let durationMs: UInt64
+    }
+
+    private(set) var lastUptimeMs: UInt64 = 0
+    private(set) var lastProxyTx: UInt64 = 0
+    private(set) var lastProxyRx: UInt64 = 0
+    private(set) var stallSinceMs: UInt64?
+    private(set) var lastTxActivityMs: UInt64 = 0
+    private(set) var txAtStallStart: UInt64 = 0
+    private(set) var needsBaselineResync: Bool = false
+
+    mutating func reset() {
+        lastUptimeMs = 0
+        lastProxyTx = 0
+        lastProxyRx = 0
+        stallSinceMs = nil
+        lastTxActivityMs = 0
+        txAtStallStart = 0
+        needsBaselineResync = false
+    }
+
+    mutating func markNeedsBaselineResync() {
+        stallSinceMs = nil
+        lastTxActivityMs = 0
+        needsBaselineResync = true
+    }
+
+    mutating func update(
+        uptimeMs: UInt64,
+        proxyTxPkts: UInt64,
+        proxyRxPkts: UInt64,
+        sleeping: Bool
+    ) -> Sample {
+        if sleeping {
+            lastProxyRx = proxyRxPkts
+            lastProxyTx = proxyTxPkts
+            stallSinceMs = nil
+            lastTxActivityMs = 0
+            txAtStallStart = proxyTxPkts
+            needsBaselineResync = true
+        } else if needsBaselineResync || uptimeMs < lastUptimeMs || proxyRxPkts > lastProxyRx {
+            needsBaselineResync = false
+            lastProxyRx = proxyRxPkts
+            lastProxyTx = proxyTxPkts
+            stallSinceMs = nil
+            lastTxActivityMs = 0
+            txAtStallStart = proxyTxPkts
+        } else if proxyTxPkts > lastProxyTx {
+            if stallSinceMs == nil
+                || StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: uptimeMs, lastTxActivityMs: lastTxActivityMs) {
+                stallSinceMs = uptimeMs
+                txAtStallStart = lastProxyTx
+            }
+            lastProxyTx = proxyTxPkts
+            lastTxActivityMs = uptimeMs
+        } else if stallSinceMs != nil {
+            if StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: uptimeMs, lastTxActivityMs: lastTxActivityMs) {
+                stallSinceMs = nil
+                lastTxActivityMs = 0
+                txAtStallStart = proxyTxPkts
+            }
+        }
+        lastUptimeMs = uptimeMs
+        let txDelta: UInt64 = proxyTxPkts >= txAtStallStart ? (proxyTxPkts - txAtStallStart) : 0
+        let durationMs: UInt64 = stallSinceMs.map { uptimeMs >= $0 ? (uptimeMs - $0) : 0 } ?? 0
+        let isStalled = stallSinceMs != nil
+            && txDelta >= Self.minTxDeltaPackets
+            && durationMs >= Self.minStallDurationMs
+        return Sample(isStalled: isStalled, durationMs: isStalled ? durationMs : 0)
+    }
+}
+
 struct RestoredTunnelHealth: Equatable, Sendable {
     let proxyRxPackets: UInt64
     let lastRxAgeMs: UInt64

@@ -139,12 +139,7 @@ final class RustV4Tunnel: @unchecked Sendable {
     private var lastRxPacketsObserved: UInt64 = 0
     private var lastTxPacketsObserved: UInt64 = 0
     private var lastRxActivityUptime: TimeInterval = 0
-    private var lastErrorStatsUptimeMs: UInt64 = 0
-    private var lastErrorStatsProxyTx: UInt64 = 0
-    private var lastErrorStatsProxyRx: UInt64 = 0
-    private var errorStatsStallSinceMs: UInt64?
-    private var errorStatsTxAtStallStart: UInt64 = 0
-    private var errorStatsNeedsBaselineResync = false
+    private var proxyTxStallTracker = ProxyTxStallTracker()
 
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).RustV4Tunnel.pathMonitor", qos: .utility)
@@ -172,7 +167,6 @@ final class RustV4Tunnel: @unchecked Sendable {
     private var lastObservedRxBootSeconds: TimeInterval?
     private var lastObservedRxPacketsForBoot: UInt64 = 0
     private var lastWakeRebindBootSeconds: TimeInterval = 0
-    private var errorStatsLastTxActivityMs: UInt64 = 0
     private var cachedWifiIfIndex: UInt32 = 0
     private var cachedCellularIfIndex: UInt32 = 0
     private var cachedOtherIfIndex: UInt32 = 0
@@ -343,9 +337,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                         self.lastSameExpensiveReconnectUptime = now
                         self.lastWakeRebindBootSeconds = now
                         self.lastDispatchedIfIndex = reconnectIdx
-                        self.errorStatsStallSinceMs = nil
-                        self.errorStatsLastTxActivityMs = 0
-                        self.errorStatsNeedsBaselineResync = true
+                        self.proxyTxStallTracker.markNeedsBaselineResync()
                         self.lock.unlock()
                         var stBefore = DSVPNV4Stats()
                         dsvpn_v4_get_stats(handle.ptr, &stBefore)
@@ -580,13 +572,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         lastRxPacketsObserved = 0
         lastTxPacketsObserved = 0
         lastRxActivityUptime = ProcessInfo.processInfo.systemUptime
-        lastErrorStatsUptimeMs = 0
-        lastErrorStatsProxyTx = 0
-        lastErrorStatsProxyRx = 0
-        errorStatsStallSinceMs = nil
-        errorStatsLastTxActivityMs = 0
-        errorStatsTxAtStallStart = 0
-        errorStatsNeedsBaselineResync = false
+        proxyTxStallTracker.reset()
         lastSleepBootSeconds = nil
         lastSameIfWakeLogBootSeconds = 0
         suppressedSameIfWakeCount = 0
@@ -615,12 +601,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         lock.lock()
         running = false
         readLoopStarted = false
-        lastErrorStatsUptimeMs = 0
-        lastErrorStatsProxyTx = 0
-        lastErrorStatsProxyRx = 0
-        errorStatsStallSinceMs = nil
-        errorStatsTxAtStallStart = 0
-        errorStatsNeedsBaselineResync = false
+        proxyTxStallTracker.reset()
         lastSleepBootSeconds = nil
         lastSameIfWakeLogBootSeconds = 0
         suppressedSameIfWakeCount = 0
@@ -668,9 +649,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         if let preferences {
             self.preferences = preferences
         }
-        errorStatsStallSinceMs = nil
-        errorStatsLastTxActivityMs = 0
-        errorStatsNeedsBaselineResync = true
+        proxyTxStallTracker.markNeedsBaselineResync()
         lastObservedRxBootSeconds = nil
         lastObservedRxPacketsForBoot = 0
         lastWakeRebindBootSeconds = 0
@@ -684,9 +663,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         guard let handle = currentEngineHandle() else { return }
         let now = Self.monotonicBootSeconds()
         lock.lock()
-        errorStatsStallSinceMs = nil
-        errorStatsLastTxActivityMs = 0
-        errorStatsNeedsBaselineResync = true
+        proxyTxStallTracker.markNeedsBaselineResync()
         let recentPathRebind = lastPathMonitorRebindUptime > 0 && (now - lastPathMonitorRebindUptime) < 5.0
         let pmBaselineUdpErr = lastPathMonitorRebindUdpErrors
         let pmBaselineRxPkts = lastPathMonitorRebindRxPackets
@@ -723,9 +700,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         lock.lock()
         sleeping = true
         lastSleepBootSeconds = Self.monotonicBootSeconds()
-        errorStatsStallSinceMs = nil
-        errorStatsLastTxActivityMs = 0
-        errorStatsNeedsBaselineResync = true
+        proxyTxStallTracker.markNeedsBaselineResync()
         lock.unlock()
         pathMonitorQueue.async { [weak self] in
             self?.sameExpensiveHandoverWork?.cancel()
@@ -745,9 +720,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         sleeping = false
         let sleptSinceBoot = lastSleepBootSeconds
         lastSleepBootSeconds = nil
-        errorStatsStallSinceMs = nil
-        errorStatsLastTxActivityMs = 0
-        errorStatsNeedsBaselineResync = true
+        proxyTxStallTracker.markNeedsBaselineResync()
         let observedRxBoot = lastObservedRxBootSeconds
         let lastRebindBoot = lastWakeRebindBootSeconds
         lock.unlock()
@@ -883,9 +856,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         }
         if rc == 0 {
             lock.lock()
-            errorStatsStallSinceMs = nil
-            errorStatsLastTxActivityMs = 0
-            errorStatsNeedsBaselineResync = true
+            proxyTxStallTracker.markNeedsBaselineResync()
             lastObservedRxBootSeconds = nil
             lastObservedRxPacketsForBoot = 0
             lastWakeRebindBootSeconds = 0
@@ -987,40 +958,14 @@ final class RustV4Tunnel: @unchecked Sendable {
             lastObservedRxPacketsForBoot = st.rx_packets
             lastObservedRxBootSeconds = nowBoot
         }
-        if sleeping {
-            lastErrorStatsProxyRx = pRxPkts
-            lastErrorStatsProxyTx = pTxPkts
-            errorStatsStallSinceMs = nil
-            errorStatsLastTxActivityMs = 0
-            errorStatsTxAtStallStart = pTxPkts
-            errorStatsNeedsBaselineResync = true
-        } else if errorStatsNeedsBaselineResync || st.uptime_ms < lastErrorStatsUptimeMs || pRxPkts > lastErrorStatsProxyRx {
-            errorStatsNeedsBaselineResync = false
-            lastErrorStatsProxyRx = pRxPkts
-            lastErrorStatsProxyTx = pTxPkts
-            errorStatsStallSinceMs = nil
-            errorStatsLastTxActivityMs = 0
-            errorStatsTxAtStallStart = pTxPkts
-        } else if pTxPkts > lastErrorStatsProxyTx {
-            let priorDelta: UInt64 = lastErrorStatsProxyTx >= errorStatsTxAtStallStart ? (lastErrorStatsProxyTx - errorStatsTxAtStallStart) : 0
-            if errorStatsStallSinceMs == nil
-                || (priorDelta < 8 && StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: st.uptime_ms, lastTxActivityMs: errorStatsLastTxActivityMs)) {
-                errorStatsStallSinceMs = st.uptime_ms
-                errorStatsTxAtStallStart = lastErrorStatsProxyTx
-            }
-            lastErrorStatsProxyTx = pTxPkts
-            errorStatsLastTxActivityMs = st.uptime_ms
-        } else if errorStatsStallSinceMs != nil {
-            let currentDelta: UInt64 = pTxPkts >= errorStatsTxAtStallStart ? (pTxPkts - errorStatsTxAtStallStart) : 0
-            if currentDelta < 8 && StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: st.uptime_ms, lastTxActivityMs: errorStatsLastTxActivityMs) {
-                errorStatsStallSinceMs = nil
-                errorStatsLastTxActivityMs = 0
-            }
-        }
-        lastErrorStatsUptimeMs = st.uptime_ms
-        let txDeltaDuringStall: UInt64 = pTxPkts >= errorStatsTxAtStallStart ? (pTxPkts - errorStatsTxAtStallStart) : 0
-        let stallDurationMs: UInt64 = errorStatsStallSinceMs.map { st.uptime_ms >= $0 ? (st.uptime_ms - $0) : 0 } ?? 0
-        let isProxyTxStalled = errorStatsStallSinceMs != nil && txDeltaDuringStall >= 8 && stallDurationMs >= 15_000
+        let stallSample = proxyTxStallTracker.update(
+            uptimeMs: st.uptime_ms,
+            proxyTxPkts: pTxPkts,
+            proxyRxPkts: pRxPkts,
+            sleeping: sleeping
+        )
+        let isProxyTxStalled = stallSample.isStalled
+        let stallDurationMs = stallSample.durationMs
         lock.unlock()
         writeLock.lock()
         let qDrops = writeQueueDrops
@@ -1158,40 +1103,14 @@ final class RustV4Tunnel: @unchecked Sendable {
         }
         let active = (now - lastRxActivityUptime) < 12.0
 
-        if sleeping {
-            lastErrorStatsProxyRx = pRxPkts
-            lastErrorStatsProxyTx = pTxPkts
-            errorStatsStallSinceMs = nil
-            errorStatsLastTxActivityMs = 0
-            errorStatsTxAtStallStart = pTxPkts
-            errorStatsNeedsBaselineResync = true
-        } else if errorStatsNeedsBaselineResync || st.uptime_ms < lastErrorStatsUptimeMs || pRxPkts > lastErrorStatsProxyRx {
-            errorStatsNeedsBaselineResync = false
-            lastErrorStatsProxyRx = pRxPkts
-            lastErrorStatsProxyTx = pTxPkts
-            errorStatsStallSinceMs = nil
-            errorStatsLastTxActivityMs = 0
-            errorStatsTxAtStallStart = pTxPkts
-        } else if pTxPkts > lastErrorStatsProxyTx {
-            let priorDelta: UInt64 = lastErrorStatsProxyTx >= errorStatsTxAtStallStart ? (lastErrorStatsProxyTx - errorStatsTxAtStallStart) : 0
-            if errorStatsStallSinceMs == nil
-                || (priorDelta < 8 && StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: st.uptime_ms, lastTxActivityMs: errorStatsLastTxActivityMs)) {
-                errorStatsStallSinceMs = st.uptime_ms
-                errorStatsTxAtStallStart = lastErrorStatsProxyTx
-            }
-            lastErrorStatsProxyTx = pTxPkts
-            errorStatsLastTxActivityMs = st.uptime_ms
-        } else if errorStatsStallSinceMs != nil {
-            let currentDelta: UInt64 = pTxPkts >= errorStatsTxAtStallStart ? (pTxPkts - errorStatsTxAtStallStart) : 0
-            if currentDelta < 8 && StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: st.uptime_ms, lastTxActivityMs: errorStatsLastTxActivityMs) {
-                errorStatsStallSinceMs = nil
-                errorStatsLastTxActivityMs = 0
-            }
-        }
-        lastErrorStatsUptimeMs = st.uptime_ms
-        let txDeltaDuringStall: UInt64 = pTxPkts >= errorStatsTxAtStallStart ? (pTxPkts - errorStatsTxAtStallStart) : 0
-        let stallDurationMs: UInt64 = errorStatsStallSinceMs.map { st.uptime_ms >= $0 ? (st.uptime_ms - $0) : 0 } ?? 0
-        let isProxyTxStalled = errorStatsStallSinceMs != nil && txDeltaDuringStall >= 8 && stallDurationMs >= 15_000
+        let stallSample = proxyTxStallTracker.update(
+            uptimeMs: st.uptime_ms,
+            proxyTxPkts: pTxPkts,
+            proxyRxPkts: pRxPkts,
+            sleeping: sleeping
+        )
+        let isProxyTxStalled = stallSample.isStalled
+        let stallDurationMs = stallSample.durationMs
         lock.unlock()
 
         writeLock.lock()
