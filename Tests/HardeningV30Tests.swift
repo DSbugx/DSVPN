@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "8.5.6")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "8.5.9")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -800,6 +800,117 @@ final class HardeningV30Tests: XCTestCase {
         s = tracker.update(uptimeMs: 117_000, proxyTxPkts: 122, proxyRxPkts: 201, sleeping: false)
         XCTAssertFalse(s.isStalled)
         XCTAssertEqual(s.durationMs, 0)
+    }
+
+    func testConnectedLatencyNoticePolicyAlignsDisplayedAndVerifiedDelays() {
+        // Post-switch verified delay (86ms) and displayed old-node delay (308ms) take precedence over
+        // pre-switch UDP handshake probes (282ms / 307ms).
+        let switched = ConnectedLatencyNoticePolicy.resolvedSwitchNoticeDelays(
+            verifiedNewMS: 86,
+            probedNewMS: 282,
+            displayedOldMS: 308,
+            baselineOldMS: 307
+        )
+        XCTAssertEqual(switched.newMS, 86)
+        XCTAssertEqual(switched.oldMS, 308)
+
+        // If verified delay spikes above old delay, omit illogical "(was lower ms)" suffix.
+        let spiked = ConnectedLatencyNoticePolicy.resolvedSwitchNoticeDelays(
+            verifiedNewMS: 320,
+            probedNewMS: 282,
+            displayedOldMS: 308,
+            baselineOldMS: 307
+        )
+        XCTAssertEqual(spiked.newMS, 320)
+        XCTAssertNil(spiked.oldMS)
+
+        // Keep-current notice prefers post-verify live delay over pre-verify UDP baseline.
+        XCTAssertEqual(ConnectedLatencyNoticePolicy.resolvedKeepNoticeDelay(verifiedCurrentMS: 82, baselineMS: 120), 82)
+        XCTAssertEqual(ConnectedLatencyNoticePolicy.resolvedKeepNoticeDelay(verifiedCurrentMS: nil, baselineMS: 120), 120)
+        XCTAssertNil(ConnectedLatencyNoticePolicy.resolvedKeepNoticeDelay(verifiedCurrentMS: 0, baselineMS: nil))
+    }
+
+    func testConnectedLatencyOpportunisticSwitchPolicyEnforcesMarginAndDetourGuard() {
+        XCTAssertEqual(ConnectedLatencyNoticePolicy.minSwitchGainMS, 20)
+
+        // Significant gain (>= 20ms) on non-detour node switches.
+        XCTAssertTrue(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+            candidateDelayMS: 282, baselineDelayMS: 307, candidateIsDetour: false, currentIsNearby: true
+        ))
+        XCTAssertTrue(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+            candidateDelayMS: 66, baselineDelayMS: 86, candidateIsDetour: false, currentIsNearby: true
+        ))
+
+        // Small jitter (< 20ms) does not trigger cross-metric hot-switch.
+        XCTAssertFalse(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+            candidateDelayMS: 75, baselineDelayMS: 86, candidateIsDetour: false, currentIsNearby: true
+        ))
+
+        // Never opportunistically switch from a nearby PoP to a detour PoP on raw UDP RTT alone.
+        XCTAssertFalse(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+            candidateDelayMS: 60, baselineDelayMS: 150, candidateIsDetour: true, currentIsNearby: true
+        ))
+
+        // Switching away from a non-nearby node with >= 20ms gain is allowed.
+        XCTAssertTrue(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+            candidateDelayMS: 200, baselineDelayMS: 300, candidateIsDetour: true, currentIsNearby: false
+        ))
+
+        // Invalid delays never switch.
+        XCTAssertFalse(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+            candidateDelayMS: 0, baselineDelayMS: 100, candidateIsDetour: false, currentIsNearby: false
+        ))
+        XCTAssertFalse(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+            candidateDelayMS: 50, baselineDelayMS: -1, candidateIsDetour: false, currentIsNearby: false
+        ))
+    }
+
+    func testPhysicalDirectProbeHelperDNSAndFakeIPFiltering() {
+        XCTAssertTrue(PhysicalDirectProbeHelper.isIPLiteral("203.0.113.10"))
+        XCTAssertTrue(PhysicalDirectProbeHelper.isIPLiteral("2606:4700:4700::1111"))
+        XCTAssertTrue(PhysicalDirectProbeHelper.isIPLiteral("[2606:4700:4700::1111]"))
+        XCTAssertFalse(PhysicalDirectProbeHelper.isIPLiteral("tw-fixed-03.example.com"))
+
+        XCTAssertTrue(PhysicalDirectProbeHelper.isFakeIPAddress("198.18.0.2"))
+        XCTAssertTrue(PhysicalDirectProbeHelper.isFakeIPAddress("198.19.255.254"))
+        XCTAssertTrue(PhysicalDirectProbeHelper.isFakeIPAddress("fd00:198:18::2"))
+        XCTAssertFalse(PhysicalDirectProbeHelper.isFakeIPAddress("1.1.1.1"))
+        XCTAssertFalse(PhysicalDirectProbeHelper.isFakeIPAddress("203.0.113.10"))
+        XCTAssertFalse(PhysicalDirectProbeHelper.isFakeIPAddress("2606:4700:4700::1111"))
+
+        let query = PhysicalDirectProbeHelper.buildDNSQuery(domain: "node.example.com", qtype: 1, transactionID: 0x1234)
+        XCTAssertNotNil(query)
+
+        // Synthetic RFC 1035 response: 1 question ("node.example.com" A IN) + 2 answers (FakeIP 198.18.0.9 + real 203.0.113.42)
+        var resp = Data([
+            0x12, 0x34, // txID
+            0x81, 0x80, // QR=1, RD=1, RA=1, RCODE=0
+            0x00, 0x01, // QDCOUNT=1
+            0x00, 0x02, // ANCOUNT=2
+            0x00, 0x00, 0x00, 0x00,
+            4, 0x6E, 0x6F, 0x64, 0x65, // node
+            7, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, // example
+            3, 0x63, 0x6F, 0x6D, // com
+            0x00,
+            0x00, 0x01, 0x00, 0x01, // QTYPE=A, QCLASS=IN
+            // Answer 1: compressed pointer 0xC00C, A, IN, TTL=60, RDLEN=4, 198.18.0.9 (FakeIP - must be skipped)
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 198, 18, 0, 9,
+            // Answer 2: compressed pointer 0xC00C, A, IN, TTL=60, RDLEN=4, 203.0.113.42 (real IP)
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 203, 0, 113, 42,
+        ])
+        let parsed = PhysicalDirectProbeHelper.parseDNSResponse(resp, expectedTransactionID: 0x1234, expectedQType: 1)
+        XCTAssertEqual(parsed, ["203.0.113.42"])
+
+        // Mismatched txID must return empty.
+        XCTAssertTrue(PhysicalDirectProbeHelper.parseDNSResponse(resp, expectedTransactionID: 0x5678, expectedQType: 1).isEmpty)
+
+        // NXDOMAIN (RCODE=3) must return empty.
+        resp[3] = 0x83
+        XCTAssertTrue(PhysicalDirectProbeHelper.parseDNSResponse(resp, expectedTransactionID: 0x1234, expectedQType: 1).isEmpty)
+
+        // Ensure IPv6-only/NAT64 cellular carriers can resolve IPv4-only AnyTLS domains via IPv6 UDP transport (qtype=A).
+        XCTAssertTrue(PhysicalDirectProbeHelper.directResolvers.contains(where: { $0.family == AF_INET6 && $0.qtype == 1 }))
+        XCTAssertTrue(PhysicalDirectProbeHelper.directResolvers.contains(where: { $0.family == AF_INET6 && $0.qtype == 28 }))
     }
 
     func testRestoredTunnelFastPathPolicyEnforcesProxyHealthAndGuards() {

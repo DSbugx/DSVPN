@@ -1298,6 +1298,304 @@ enum RestoredTunnelFastPathPolicy {
     }
 }
 
+/// Keeps connected speedtest banner delays strictly aligned with the post-verification live delay
+/// shown on the header card and active node row, preventing pre-switch UDP probe vs. verified RTT drift.
+enum ConnectedLatencyNoticePolicy {
+    /// Minimum UDP-probe gain (ms) required before opportunistically hot-switching an already
+    /// connected tunnel, preventing cross-metric jitter (UDP handshake RTT vs. live HTTPS RTT)
+    /// from causing unnecessary session resets.
+    static let minSwitchGainMS = 20
+
+    static func shouldOpportunisticallySwitch(
+        candidateDelayMS: Int,
+        baselineDelayMS: Int,
+        candidateIsDetour: Bool,
+        currentIsNearby: Bool
+    ) -> Bool {
+        guard candidateDelayMS > 0, baselineDelayMS > 0 else { return false }
+        if currentIsNearby && candidateIsDetour {
+            return false
+        }
+        return baselineDelayMS - candidateDelayMS >= minSwitchGainMS
+    }
+
+    static func resolvedSwitchNoticeDelays(
+        verifiedNewMS: Int?,
+        probedNewMS: Int,
+        displayedOldMS: Int?,
+        baselineOldMS: Int
+    ) -> (newMS: Int, oldMS: Int?) {
+        let newMS = (verifiedNewMS.flatMap { $0 > 0 ? $0 : nil }) ?? probedNewMS
+        let candidateOld = (displayedOldMS.flatMap { $0 > 0 ? $0 : nil })
+            ?? (baselineOldMS > 0 ? baselineOldMS : nil)
+        let oldMS = candidateOld.flatMap { $0 > newMS ? $0 : nil }
+        return (newMS, oldMS)
+    }
+
+    static func resolvedKeepNoticeDelay(
+        verifiedCurrentMS: Int?,
+        baselineMS: Int?
+    ) -> Int? {
+        if let verified = verifiedCurrentMS, verified > 0 { return verified }
+        if let baseline = baselineMS, baseline > 0 { return baseline }
+        return nil
+    }
+}
+
+/// Resolves domain hosts directly over a bound physical interface (bypassing utun FakeIP DNS)
+/// so connected TCP latency probes never deadlock on `198.18.0.0/15` or `fd00:198:18::/48`.
+enum PhysicalDirectProbeHelper {
+    static func strippedHost(_ raw: String) -> String {
+        var h = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if h.hasPrefix("[") && h.hasSuffix("]") && h.count >= 2 {
+            h.removeFirst()
+            h.removeLast()
+        }
+        return h
+    }
+
+    static func isIPLiteral(_ raw: String) -> Bool {
+        let h = strippedHost(raw)
+        guard !h.isEmpty else { return false }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, h, &v4) == 1 { return true }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, h, &v6) == 1 { return true }
+        return false
+    }
+
+    static func isFakeIPAddress(_ raw: String) -> Bool {
+        let h = strippedHost(raw)
+        guard !h.isEmpty else { return false }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, h, &v4) == 1 {
+            return FakeIPPool.isFakeIP(UInt32(bigEndian: v4.s_addr))
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, h, &v6) == 1 {
+            let data = withUnsafeBytes(of: &v6) { Data($0) }
+            return FakeIPv6Pool.isFakeIPv6(data)
+        }
+        return false
+    }
+
+    static func buildDNSQuery(domain raw: String, qtype: UInt16, transactionID: UInt16) -> Data? {
+        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !host.isEmpty, host.utf8.count <= 253 else { return nil }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return nil }
+
+        var packet = Data(capacity: 12 + host.utf8.count + 6)
+        packet.append(UInt8((transactionID >> 8) & 0xFF))
+        packet.append(UInt8(transactionID & 0xFF))
+        packet.append(0x01) // RD = 1
+        packet.append(0x00)
+        packet.append(0x00); packet.append(0x01) // QDCOUNT = 1
+        packet.append(0x00); packet.append(0x00) // ANCOUNT = 0
+        packet.append(0x00); packet.append(0x00) // NSCOUNT = 0
+        packet.append(0x00); packet.append(0x00) // ARCOUNT = 0
+
+        for label in labels {
+            let utf8 = Array(label.utf8)
+            guard !utf8.isEmpty, utf8.count <= 63 else { return nil }
+            packet.append(UInt8(utf8.count))
+            packet.append(contentsOf: utf8)
+        }
+        packet.append(0x00)
+        packet.append(UInt8((qtype >> 8) & 0xFF))
+        packet.append(UInt8(qtype & 0xFF))
+        packet.append(0x00); packet.append(0x01) // QCLASS = IN
+        return packet
+    }
+
+    static func parseDNSResponse(_ data: Data, expectedTransactionID: UInt16, expectedQType: UInt16) -> [String] {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 12 else { return [] }
+        let txID = (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
+        guard txID == expectedTransactionID else { return [] }
+        let flags = (UInt16(bytes[2]) << 8) | UInt16(bytes[3])
+        guard (flags & 0x8000) != 0, (flags & 0x000F) == 0 else { return [] }
+
+        let qdCount = Int((UInt16(bytes[4]) << 8) | UInt16(bytes[5]))
+        let anCount = Int((UInt16(bytes[6]) << 8) | UInt16(bytes[7]))
+        guard anCount > 0 else { return [] }
+
+        var offset = 12
+        for _ in 0..<qdCount {
+            guard let next = skipDNSName(bytes, from: offset), next + 4 <= bytes.count else { return [] }
+            offset = next + 4
+        }
+
+        var ips: [String] = []
+        for _ in 0..<anCount {
+            guard let next = skipDNSName(bytes, from: offset), next + 10 <= bytes.count else { break }
+            let rtype = (UInt16(bytes[next]) << 8) | UInt16(bytes[next + 1])
+            let rdlen = Int((UInt16(bytes[next + 8]) << 8) | UInt16(bytes[next + 9]))
+            let rdataStart = next + 10
+            guard rdataStart + rdlen <= bytes.count else { break }
+
+            if rtype == expectedQType {
+                if rtype == 1 && rdlen == 4 {
+                    let ip = "\(bytes[rdataStart]).\(bytes[rdataStart + 1]).\(bytes[rdataStart + 2]).\(bytes[rdataStart + 3])"
+                    if !isFakeIPAddress(ip) { ips.append(ip) }
+                } else if rtype == 28 && rdlen == 16 {
+                    var addr6 = in6_addr()
+                    withUnsafeMutableBytes(of: &addr6) { dst in
+                        dst.copyBytes(from: bytes[rdataStart..<(rdataStart + 16)])
+                    }
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    if inet_ntop(AF_INET6, &addr6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                        let ip = String(cString: buf)
+                        if !isFakeIPAddress(ip) { ips.append(ip) }
+                    }
+                }
+            }
+            offset = rdataStart + rdlen
+        }
+        return ips
+    }
+
+    private static func skipDNSName(_ bytes: [UInt8], from start: Int) -> Int? {
+        var offset = start
+        while offset < bytes.count {
+            let len = Int(bytes[offset])
+            if len == 0 {
+                return offset + 1
+            }
+            if (len & 0xC0) == 0xC0 {
+                return (offset + 2 <= bytes.count) ? (offset + 2) : nil
+            }
+            guard (len & 0xC0) == 0 else { return nil }
+            offset += 1 + len
+            guard offset <= bytes.count else { return nil }
+        }
+        return nil
+    }
+
+    /// Ordered direct UDP resolvers: IPv4 A queries first, followed by IPv6-transport A queries
+    /// (so IPv4-only domains still resolve on IPv6-only/NAT64 cellular carriers for NWConnection synthesis),
+    /// and finally IPv6 AAAA queries for IPv6-only targets.
+    static let directResolvers: [(server: String, family: Int32, qtype: UInt16)] = [
+        ("223.5.5.5", AF_INET, 1),
+        ("119.29.29.29", AF_INET, 1),
+        ("1.1.1.1", AF_INET, 1),
+        ("2400:3200::1", AF_INET6, 1),
+        ("2606:4700:4700::1111", AF_INET6, 1),
+        ("2400:3200::1", AF_INET6, 28),
+        ("2606:4700:4700::1111", AF_INET6, 28),
+    ]
+
+    static func resolveHostDirect(host: String, bindInterface: String?, timeoutSeconds: Double = 1.2) -> String? {
+        let trimmed = strippedHost(host)
+        guard !trimmed.isEmpty else { return nil }
+        if isIPLiteral(trimmed) { return trimmed }
+
+        let boundIfIndex: UInt32 = bindInterface.flatMap { $0.isEmpty ? nil : if_nametoindex($0) } ?? 0
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(0.2, timeoutSeconds) * 1_000_000_000)
+
+        for entry in directResolvers {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= deadlineNs { break }
+            let remainingMs = Int((deadlineNs - nowNs) / 1_000_000)
+            if remainingMs <= 20 { break }
+            let perAttemptMs = min(300, remainingMs)
+            if let ip = querySingleUDPResolver(
+                domain: trimmed,
+                server: entry.server,
+                family: entry.family,
+                qtype: entry.qtype,
+                boundIfIndex: boundIfIndex,
+                timeoutMs: perAttemptMs
+            ) {
+                return ip
+            }
+        }
+        return nil
+    }
+
+    private static func querySingleUDPResolver(
+        domain: String,
+        server: String,
+        family: Int32,
+        qtype: UInt16,
+        boundIfIndex: UInt32,
+        timeoutMs: Int
+    ) -> String? {
+        let txID = UInt16.random(in: 1...UInt16.max)
+        guard let query = buildDNSQuery(domain: domain, qtype: qtype, transactionID: txID) else { return nil }
+
+        let fd = Darwin.socket(family, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        if boundIfIndex > 0 {
+            var idx = boundIfIndex
+            if family == AF_INET6 {
+                _ = Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+            } else {
+                _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+            }
+        }
+
+        let connected: Int32
+        if family == AF_INET {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UInt16(53).bigEndian
+            guard inet_pton(AF_INET, server, &addr.sin_addr) == 1 else { return nil }
+            connected = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        } else {
+            var addr6 = sockaddr_in6()
+            addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = UInt16(53).bigEndian
+            guard inet_pton(AF_INET6, server, &addr6.sin6_addr) == 1 else { return nil }
+            connected = withUnsafePointer(to: &addr6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+        }
+        guard connected == 0 else { return nil }
+
+        let sent = query.withUnsafeBytes { rawBuf in
+            Darwin.send(fd, rawBuf.baseAddress, rawBuf.count, 0)
+        }
+        guard sent == query.count else { return nil }
+
+        let attemptDeadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(1, timeoutMs)) * 1_000_000
+        while true {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= attemptDeadlineNs { return nil }
+            let remMs = Int32(max(1, min(Int((attemptDeadlineNs - nowNs) / 1_000_000), timeoutMs)))
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&pfd, 1, remMs)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            guard ready > 0, (pfd.revents & Int16(POLLIN)) != 0 else { return nil }
+            break
+        }
+
+        var recvBuf = [UInt8](repeating: 0, count: 1500)
+        let n = Darwin.recv(fd, &recvBuf, recvBuf.count, 0)
+        guard n >= 12 else { return nil }
+        let ips = parseDNSResponse(Data(recvBuf.prefix(n)), expectedTransactionID: txID, expectedQType: qtype)
+        return ips.first
+    }
+}
+
 // MARK: - Adaptive UDP Screening Wave Controller
 
 struct AdaptiveWaveProfile: Equatable, Sendable {

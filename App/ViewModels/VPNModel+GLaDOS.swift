@@ -596,11 +596,12 @@ extension VPNModel {
         }
         for start in stride(from: 0, to: nodes.count, by: batchSize) {
             if Task.isCancelled || gladosMeasureToken != measureToken { break }
+            let bindInterface = connected ? resolvedPhysicalInterface() : nil
             let batch = Array(nodes[start..<min(start + batchSize, nodes.count)])
             let batchResults = await withTaskGroup(of: (String, Int).self) { group in
                 for node in batch {
                     group.addTask {
-                        let ms = await Self.probeTCPNodeLatency(host: node.server, port: node.port)
+                        let ms = await Self.probeTCPNodeLatency(host: node.server, port: node.port, bindInterface: bindInterface)
                         return (node.id, ms)
                     }
                 }
@@ -667,10 +668,25 @@ extension VPNModel {
 
     private static let tcpProbeQueue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).anytls.probe")
 
-    private static func probeTCPNodeLatency(host: String, port: Int) async -> Int {
+    private static func probeTCPNodeLatency(host: String, port: Int, bindInterface: String? = nil) async -> Int {
         guard (1...65535).contains(port),
               let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)),
               !Task.isCancelled else { return -1 }
+
+        // When VPN is connected, system DNS may return a utun FakeIP (198.18.0.0/15 or fd00:198:18::/48)
+        // for domain-based AnyTLS nodes, which is then blocked by `prohibitedInterfaceTypes = [.other]`.
+        // Pre-resolve domains directly over the bound physical interface so NWConnection connects to the
+        // real IP literal (preserving iOS NAT64 support) without touching utun FakeIP DNS.
+        let targetHost: String
+        if let iface = bindInterface, !iface.isEmpty, !PhysicalDirectProbeHelper.isIPLiteral(host) {
+            let resolved = await Task.detached(priority: .utility) {
+                PhysicalDirectProbeHelper.resolveHostDirect(host: host, bindInterface: iface)
+            }.value
+            if Task.isCancelled { return -1 }
+            targetHost = resolved ?? host
+        } else {
+            targetHost = host
+        }
         final class ProbeState: @unchecked Sendable {
             private let lock = NSLock()
             private var finished = false
@@ -726,7 +742,7 @@ extension VPNModel {
             await withCheckedContinuation { continuation in
                 let params = NWParameters.tcp
                 params.prohibitedInterfaceTypes = [.other]
-                let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+                let connection = NWConnection(host: NWEndpoint.Host(targetHost), port: nwPort, using: params)
                 let queue = tcpProbeQueue
                 let start = DispatchTime.now().uptimeNanoseconds
 

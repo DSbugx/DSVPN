@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Network
 import NetworkExtension
 import Observation
@@ -1057,7 +1058,7 @@ final class VPNModel {
                 let wasSatisfied = self.isPhysicalNetworkSatisfied
                 self.isPhysicalNetworkSatisfied = satisfied
                 self.networkTypeLabel = label
-                if let physIface { self.currentPhysicalInterface = physIface }
+                if let physIface { self.currentPhysicalInterface = physIface } else if !satisfied { self.currentPhysicalInterface = nil }
                 if !interfaceKey.isEmpty { self.watchdog.handlePathUpdate(interfaceKey: interfaceKey) }
                 if satisfied && self.foreground && self.offlineSettingsRoot == nil {
                     self.networkAccessPrimer.start()
@@ -1093,6 +1094,92 @@ final class VPNModel {
         }
         monitor.start(queue: DispatchQueue(label: AppIdentity.effectiveBundleID + ".ui.pathmonitor", qos: .utility))
         pathMonitor = monitor
+    }
+
+    /// Returns the active physical interface name (e.g. `en0`, `pdp_ip0`) synchronously.
+    /// Prefers the live `NWPathMonitor.currentPath`, falls back to the cached value and finally
+    /// `getifaddrs()`, preventing cold-start or handover probes from routing back through `utun`.
+    func resolvedPhysicalInterface() -> String? {
+        if let path = pathMonitor?.currentPath, path.status == .satisfied {
+            let activeType: NWInterface.InterfaceType?
+            if path.usesInterfaceType(.wifi) {
+                activeType = .wifi
+            } else if path.usesInterfaceType(.cellular) {
+                activeType = .cellular
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                activeType = .wiredEthernet
+            } else {
+                activeType = nil
+            }
+            let fromPath: String?
+            if let activeType {
+                fromPath = path.availableInterfaces.first(where: { $0.type == activeType })?.name
+            } else {
+                fromPath = path.availableInterfaces.first(where: { $0.type == .wifi })?.name
+                    ?? path.availableInterfaces.first(where: { $0.type == .cellular })?.name
+                    ?? path.availableInterfaces.first(where: { $0.type == .wiredEthernet })?.name
+            }
+            if let fromPath, !fromPath.isEmpty {
+                currentPhysicalInterface = fromPath
+                return fromPath
+            }
+        }
+        if let cached = currentPhysicalInterface, !cached.isEmpty, if_nametoindex(cached) > 0 {
+            return cached
+        }
+        let discovered = Self.discoverPhysicalInterfaceViaGetifaddrs()
+        if let discovered, !discovered.isEmpty {
+            currentPhysicalInterface = discovered
+        }
+        return discovered
+    }
+
+    private static func discoverPhysicalInterfaceViaGetifaddrs() -> String? {
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return nil }
+        defer { freeifaddrs(ifap) }
+
+        var wifiCandidate: String?
+        var cellCandidate: String?
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            defer { ptr = cur.pointee.ifa_next }
+            let flags = cur.pointee.ifa_flags
+            let upRunning = (flags & UInt32(IFF_UP)) != 0 && (flags & UInt32(IFF_RUNNING)) != 0
+            let isLoopback = (flags & UInt32(IFF_LOOPBACK)) != 0
+            guard upRunning, !isLoopback, let cName = cur.pointee.ifa_name, let sa = cur.pointee.ifa_addr else { continue }
+            let name = String(cString: cName)
+            if name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("awdl")
+                || name.hasPrefix("llw") || name.hasPrefix("lo") || name.hasPrefix("anpi")
+                || name.hasPrefix("ap") || name.hasPrefix("bridge") {
+                continue
+            }
+            let family = Int32(sa.pointee.sa_family)
+            if family == AF_INET {
+                let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let hostIP = UInt32(bigEndian: sin.sin_addr.s_addr)
+                // Skip 169.254.0.0/16 APIPA link-local IPv4
+                if (hostIP & 0xFFFF_0000) == 0xA9FE_0000 { continue }
+            } else if family == AF_INET6 {
+                let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                let b0 = sin6.sin6_addr.__u6_addr.__u6_addr8.0
+                let b1 = sin6.sin6_addr.__u6_addr.__u6_addr8.1
+                // Skip fe80::/10 link-local IPv6
+                if b0 == 0xFE && (b1 & 0xC0) == 0x80 { continue }
+            } else {
+                continue
+            }
+            if name == "en0" {
+                return "en0"
+            } else if name.hasPrefix("en") && wifiCandidate == nil {
+                wifiCandidate = name
+            } else if name == "pdp_ip0" {
+                cellCandidate = "pdp_ip0"
+            } else if name.hasPrefix("pdp_ip") && cellCandidate == nil {
+                cellCandidate = name
+            }
+        }
+        return wifiCandidate ?? cellCandidate
     }
 
     func stopNetworkPathMonitor() {

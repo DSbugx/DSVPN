@@ -243,7 +243,7 @@ extension VPNModel {
                         account: account,
                         timeout: 2.5,
                         maxWinners: allNodes.count,
-                        bindInterface: currentPhysicalInterface,
+                        bindInterface: resolvedPhysicalInterface(),
                         awgI1Preset: configuration.awgI1Preset
                     )
                     udpMatchesByID = Dictionary(matches.map { ($0.endpoint.id, $0) }, uniquingKeysWith: { _, latest in latest })
@@ -263,6 +263,8 @@ extension VPNModel {
             }
             if !Task.isCancelled, let liveSession, runtimeState?.sessionID == liveSession, systemConnected, !stoppingConnection {
                 var didSwitch = false
+                var didAttemptSwitchFallback = false
+                var keptBaselineUDP: Int?
                 if switchIfLower {
                     // Compare same-protocol UDP handshake RTTs and exclude retried nodes to avoid false low RTTs.
                     // Because the active WARP endpoint is excluded from live UDP screening to protect the session counter,
@@ -274,16 +276,29 @@ extension VPNModel {
                         if let med = results[original.endpoint.id]?.median, med > 0 { return Int(med) }
                         return nil
                     }()
-                    let bestCandidate: (endpoint: WARPEndpoint, delay: Int)? = cached.results.compactMap { res in
-                        guard let match = udpMatchesByID[res.endpoint.id], !match.retried, match.rttMS > 0 else { return nil }
-                        return (res.endpoint, match.rttMS)
-                    }.min(by: { $0.delay < $1.delay })
+                    let currentIsNearby = results[original.endpoint.id]?.isNearbyPoP ?? false
+                    let bestCandidate: (endpoint: WARPEndpoint, delay: Int, isDetour: Bool)? = {
+                        guard let baseline = baselineUDP, baseline > 0 else { return nil }
+                        return cached.results.compactMap { res -> (endpoint: WARPEndpoint, delay: Int, isDetour: Bool)? in
+                            guard res.endpoint != original.endpoint,
+                                  let match = udpMatchesByID[res.endpoint.id],
+                                  !match.retried,
+                                  match.rttMS > 0,
+                                  ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+                                      candidateDelayMS: match.rttMS,
+                                      baselineDelayMS: baseline,
+                                      candidateIsDetour: res.isDetourPoP,
+                                      currentIsNearby: currentIsNearby
+                                  ) else { return nil }
+                            return (res.endpoint, match.rttMS, res.isDetourPoP)
+                        }.min(by: { lhs, rhs in
+                            if lhs.isDetour != rhs.isDetour { return !lhs.isDetour }
+                            return lhs.delay < rhs.delay
+                        })
+                    }()
 
                     if let best = bestCandidate,
-                       best.endpoint != original.endpoint,
-                       let baseline = baselineUDP,
-                       baseline > 0,
-                       best.delay < baseline {
+                       let baseline = baselineUDP {
                         do {
                             let state = try await self.hotSwitch(to: best.endpoint, automatic: original.automatic, measurementCache: cached)
                             self.acceptRuntime(state, preservingVerification: false)
@@ -294,11 +309,20 @@ extension VPNModel {
                                 self.storeChoice(endpoint: best.endpoint, automatic: false)
                             }
                             didSwitch = true
-                            let notice: LocalizedText = "已无感切换更低延迟节点 · \(best.delay) ms（原 \(baseline) ms）"
+                            let delays = ConnectedLatencyNoticePolicy.resolvedSwitchNoticeDelays(
+                                verifiedNewMS: self.connectionLatency ?? trace.milliseconds,
+                                probedNewMS: best.delay,
+                                displayedOldMS: self.latency(for: original.endpoint),
+                                baselineOldMS: baseline
+                            )
+                            let notice: LocalizedText = delays.oldMS.map {
+                                "已无感切换更低延迟节点 · \(delays.newMS) ms（原 \($0) ms）"
+                            } ?? "已无感切换更低延迟节点 · \(delays.newMS) ms"
                             self.nodeRefreshNotice = notice
                             self.message = notice
                         } catch {
                             if Task.isCancelled || self.userInitiatedDisconnect || self.stoppingConnection { return }
+                            didAttemptSwitchFallback = true
                             // Never tear down or leave a working VPN stuck in "verifying" if opportunistic switch/verify failed.
                             if self.runtimeState?.endpoint != original.endpoint, self.systemConnected, !self.stoppingConnection {
                                 if let rolledBack = try? await self.hotSwitch(to: original.endpoint, automatic: original.automatic, measurementCache: cached) {
@@ -314,18 +338,25 @@ extension VPNModel {
                             self.message = "测速已完成（VPN 保持原节点连接）"
                         }
                     } else {
-                        let notice: LocalizedText = baselineUDP.map { "当前节点已是最低延迟，保持不变（\($0) ms）" }
-                            ?? "当前节点已是最低延迟，保持不变"
-                        self.nodeRefreshNotice = notice
-                        self.message = notice
+                        keptBaselineUDP = baselineUDP
                     }
                 }
-                if !didSwitch, !Task.isCancelled, runtimeState?.sessionID == liveSession, systemConnected, !stoppingConnection {
+                if !didSwitch, !didAttemptSwitchFallback, !Task.isCancelled, runtimeState?.sessionID == liveSession, systemConnected, !stoppingConnection {
                     if let trace = try? await self.verifyCurrentTunnel() {
                         self.connectionLocation = trace.location
                         if let loc = trace.location { self.nodeLocations[self.selected.id] = loc }
                         self.connectionLatency = trace.milliseconds
                         self.syncConnectionLatency()
+                    }
+                    if switchIfLower {
+                        let liveDelay = ConnectedLatencyNoticePolicy.resolvedKeepNoticeDelay(
+                            verifiedCurrentMS: self.connectionLatency,
+                            baselineMS: keptBaselineUDP
+                        )
+                        let notice: LocalizedText = liveDelay.map { "当前节点已是最低延迟，保持不变（\($0) ms）" }
+                            ?? "当前节点已是最低延迟，保持不变"
+                        self.nodeRefreshNotice = notice
+                        self.message = notice
                     }
                 }
             } else if !Task.isCancelled, !active {
@@ -540,7 +571,7 @@ extension VPNModel {
             do {
                 let activeCheckpoints: OptimizationCheckpointStore? = connected ? nil : checkpoints
                 let preparation = NodePreparation(accounts: accounts, caches: caches,
-                    registration: WARPRegistration(), optimizer: MihomoOptimizer(family: family, settings: configuration, checkpoints: activeCheckpoints ?? OptimizationCheckpointStore(root: FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-ephemeral-checkpoints")), userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil, isExpensiveNetwork: isCurrentPhysicalPathExpensive),
+                    registration: WARPRegistration(), optimizer: MihomoOptimizer(family: family, settings: configuration, checkpoints: activeCheckpoints ?? OptimizationCheckpointStore(root: FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-ephemeral-checkpoints")), userInitiated: force, bindInterface: connected ? resolvedPhysicalInterface() : nil, isExpensiveNetwork: isCurrentPhysicalPathExpensive),
                     family: family, settings: configuration, checkpoints: activeCheckpoints)
                 let ready = try await preparation.prepare(kind: kind, force: force) { [weak self] update in
                     await self?.receive(update, ticket: ticket, kind: kind)
@@ -788,7 +819,7 @@ extension VPNModel {
                         accounts: accounts,
                         caches: caches,
                         registration: WARPRegistration(),
-                        optimizer: MihomoOptimizer(family: family, settings: stepConfig, checkpoints: activeCheckpoints ?? OptimizationCheckpointStore(root: FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-ephemeral-checkpoints")), userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil, isExpensiveNetwork: isCurrentPhysicalPathExpensive),
+                        optimizer: MihomoOptimizer(family: family, settings: stepConfig, checkpoints: activeCheckpoints ?? OptimizationCheckpointStore(root: FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-ephemeral-checkpoints")), userInitiated: force, bindInterface: connected ? resolvedPhysicalInterface() : nil, isExpensiveNetwork: isCurrentPhysicalPathExpensive),
                         family: family,
                         settings: stepConfig,
                         checkpoints: activeCheckpoints
@@ -1158,7 +1189,7 @@ extension VPNModel {
             return "请先完成一次连接或优选以注册节点身份"
         }
         let probeSettings = effectiveSettings.forProtocol(account.kind).connectionSettings
-        let iface = connected ? currentPhysicalInterface : nil
+        let iface = connected ? resolvedPhysicalInterface() : nil
         Diagnostics.record("pop-discovery started protocol=\(account.kind.rawValue) family=\(probeSettings.addressFamily.rawValue) bound=\(iface ?? "default")", process: "app")
         let discoveredCount = LockedBox<Int>(0)
         let discoveredBuckets = LockedBox<[String: (minMS: Int, maxMS: Int, endpoints: Set<String>)]>([:])
