@@ -769,10 +769,11 @@ struct TunnelSwitchTransaction {
     }
 }
 
-/// Tracks endpoints/nodes that recently failed or blackholed with exponential backoff (60s -> 180s -> 600s).
+/// Tracks endpoints/nodes that recently failed or blackholed with exponential backoff (5m -> 15m -> 1h -> 4h)
+/// and failure-count-aware rotation so failover explores all healthy backups before revisiting degraded endpoints.
 struct WatchdogFailedEndpointTable: Sendable {
     static let defaultTTL: TimeInterval = 600
-    static let backoffSchedule: [TimeInterval] = [60, 180, 600]
+    static let backoffSchedule: [TimeInterval] = [300, 900, 3_600, 14_400]
     let ttl: TimeInterval
     let useExponentialBackoff: Bool
     private(set) var entries: [String: TimeInterval] = [:]
@@ -795,7 +796,7 @@ struct WatchdogFailedEndpointTable: Sendable {
         entries = entries.filter { id, ts in
             abs(now - ts) < cooldown(for: id)
         }
-        let decayWindow = max(ttl * 2, 1_200)
+        let decayWindow = max(ttl * 2, 14_400)
         lastFailureAt = lastFailureAt.filter { _, ts in
             abs(now - ts) < decayWindow
         }
@@ -858,8 +859,18 @@ struct WatchdogFailedEndpointTable: Sendable {
             lastFailureAt = [currentID: now]
             candidates = endpoints.filter { $0.id != currentID && $0.matches(preferences) }
         }
-        // Prefer an endpoint on a different UDP port to bypass single-port QoS/UDP blackholing.
-        return candidates.first(where: { $0.port != current.port }) ?? candidates.first
+        // Rank candidates by fewest recent failures first (eliminates #1 <-> #2 ping-pong when an
+        // earlier endpoint's cooldown expires), then prefer a different UDP port to bypass per-port QoS,
+        // preserving original cache quality order as tie-breaker.
+        return candidates.enumerated().min { lhs, rhs in
+            let lFails = failureCounts[lhs.element.id] ?? 0
+            let rFails = failureCounts[rhs.element.id] ?? 0
+            if lFails != rFails { return lFails < rFails }
+            let lDiffPort = lhs.element.port != current.port
+            let rDiffPort = rhs.element.port != current.port
+            if lDiffPort != rDiffPort { return lDiffPort }
+            return lhs.offset < rhs.offset
+        }?.element
     }
 
     /// Selects the best AnyTLS failover candidate without mutating cooldown state for `currentID`,
@@ -877,6 +888,9 @@ struct WatchdogFailedEndpointTable: Sendable {
         let healthy = nodes.filter { $0.id != currentID && !isCoolingDown($0.id) }
         let pool = healthy.isEmpty ? nodes.filter { $0.id != currentID } : healthy
         guard let best = pool.min(by: { lhs, rhs in
+            let lFails = failureCounts[lhs.id] ?? 0
+            let rFails = failureCounts[rhs.id] ?? 0
+            if lFails != rFails { return lFails < rFails }
             let lLat = latencies[lhs.id].flatMap { $0 > 0 ? $0 : nil } ?? Int.max
             let rLat = latencies[rhs.id].flatMap { $0 > 0 ? $0 : nil } ?? Int.max
             if lLat != rLat { return lLat < rLat }
@@ -1126,9 +1140,9 @@ enum WatchdogFlappingPolicy {
     /// Burst window: 3rd Stage-1 rebuild within 3 minutes escalates immediately to Stage-2 failover.
     static let shortWindowSeconds: TimeInterval = 180.0
     static let shortWindowMaxPriorRebuilds: Int = 2
-    /// Chronic evening-peak window: 4th Stage-1 rebuild within 10 minutes escalates to Stage-2 failover
-    /// even when individual stalls are spaced just over 3 minutes apart.
-    static let mediumWindowSeconds: TimeInterval = 600.0
+    /// Chronic evening-peak window: 4th Stage-1 rebuild within 20 minutes escalates to Stage-2 failover
+    /// even when individual stalls are spaced 4–6 minutes apart during peak congestion.
+    static let mediumWindowSeconds: TimeInterval = 1_200.0
     static let mediumWindowMaxPriorRebuilds: Int = 3
 
     static func prune(_ uptimes: inout [TimeInterval], now: TimeInterval) {

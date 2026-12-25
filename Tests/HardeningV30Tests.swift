@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "8.5.5")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "8.5.6")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -747,10 +747,16 @@ final class HardeningV30Tests: XCTestCase {
         WatchdogFlappingPolicy.prune(&chronic, now: .infinity)
         XCTAssertEqual(chronic.count, 3)
 
-        // Rebuilds older than 600s are pruned and do not trigger false escalation
-        WatchdogFlappingPolicy.prune(&chronic, now: 2200)
+        // Slow evening-peak flapping spaced ~5 min apart (16 min total span) must still escalate on 4th rebuild
+        var slowChronic: [TimeInterval] = [1000, 1264, 1568]
+        WatchdogFlappingPolicy.prune(&slowChronic, now: 1960)
+        XCTAssertEqual(slowChronic.count, 3)
+        XCTAssertTrue(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: slowChronic, now: 1960))
+
+        // Rebuilds older than 1200s are pruned and do not trigger false escalation
+        WatchdogFlappingPolicy.prune(&chronic, now: 2600)
         XCTAssertTrue(chronic.isEmpty)
-        XCTAssertFalse(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: chronic, now: 2200))
+        XCTAssertFalse(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: chronic, now: 2600))
     }
 
     func testStallIdleGapPolicyResetsStaleAnchorAfterQuietPeriod() {

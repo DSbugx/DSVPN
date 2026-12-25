@@ -113,7 +113,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private var lastRSSAlertUptime: TimeInterval = 0
     private var lastRSSCriticalAlertUptime: TimeInterval = 0
     private var wakeRouteRefreshInFlight = false
-    private static let watchdogFailedTTL: TimeInterval = 600
+    private static let watchdogFailedTTL: TimeInterval = 14_400
     private var lastFlushedLogVersion: UInt64 = 0
     private var lastLogFlushUptime: TimeInterval = 0
     private var lastClearToken: String?

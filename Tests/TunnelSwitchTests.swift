@@ -336,14 +336,34 @@ final class TunnelSwitchTests: XCTestCase {
     }
 
     func testWatchdogExponentialBackoffSchedule() {
-        var table = WatchdogFailedEndpointTable(ttl: 600, useExponentialBackoff: true)
+        var table = WatchdogFailedEndpointTable(ttl: 14_400, useExponentialBackoff: true)
         let id = "awg:162.159.192.1:2408"
         table.markFailed([id], now: 100)
-        XCTAssertEqual(table.cooldown(for: id), 60)
-        table.markFailed([id], now: 170)
-        XCTAssertEqual(table.cooldown(for: id), 180)
-        table.markFailed([id], now: 360)
-        XCTAssertEqual(table.cooldown(for: id), 600)
+        XCTAssertEqual(table.cooldown(for: id), 300)
+        table.markFailed([id], now: 410)
+        XCTAssertEqual(table.cooldown(for: id), 900)
+        table.markFailed([id], now: 1_320)
+        XCTAssertEqual(table.cooldown(for: id), 3_600)
+        table.markFailed([id], now: 5_000)
+        XCTAssertEqual(table.cooldown(for: id), 14_400)
+    }
+
+    func testWatchdogFailoverPrefersUntriedBackupsOverExpiredPingPongCandidate() {
+        var table = WatchdogFailedEndpointTable(ttl: 14_400, useExponentialBackoff: true)
+        let ep1 = WARPEndpoint(host: "8.39.125.29", port: 854, kind: .wg)
+        let ep2 = WARPEndpoint(host: "8.35.211.2", port: 1701, kind: .wg)
+        let ep3 = WARPEndpoint(host: "8.35.211.238", port: 854, kind: .wg)
+        let pool = [ep1, ep2, ep3]
+
+        // 1) ep1 fails at t=100 -> rotates to ep2 (different port, 0 prior failures)
+        let firstPick = table.selectFailoverCandidate(in: pool, current: ep1, preferences: settings, now: 100)
+        XCTAssertEqual(firstPick?.id, ep2.id)
+
+        // 2) 45 minutes later (t=2800), ep1's 5-min cooldown has expired, but ep1 still has failureCount=1
+        //    within the 4-hour decay window. When ep2 fails, failover MUST pick pristine ep3 (failureCount=0)
+        //    instead of ping-ponging back to ep1.
+        let secondPick = table.selectFailoverCandidate(in: pool, current: ep2, preferences: settings, now: 2_800)
+        XCTAssertEqual(secondPick?.id, ep3.id)
     }
 
     func testProbeResultPoPCompositeScorePrefersAsianPoPOverEuropeDetour() {
