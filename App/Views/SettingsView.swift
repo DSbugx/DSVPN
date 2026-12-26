@@ -279,10 +279,13 @@ struct SettingsView: View {
                 discoveredCodes: discoveredPoPCodes(from: summaries),
                 latencySummaries: summaries,
                 onRefresh: { onTick in
-                    let diskBaseline = loadDiskPoPBaseline()
-                    return await model.discoverPoPs { done, total in
-                        let fresh = mergeLiveMeasurements(into: diskBaseline)
-                        onTick(done, total, fresh, discoveredPoPCodes(from: fresh))
+                    let baseSummaries = poPLatencySummaries
+                    return await model.discoverPoPs { done, total, liveFresh in
+                        var merged = baseSummaries
+                        for (code, freshSummary) in liveFresh {
+                            merged[code] = freshSummary
+                        }
+                        onTick(done, total, merged, discoveredPoPCodes(from: merged))
                     }
                 }
             ) { updatedPreferred, updatedExcluded in
@@ -1009,6 +1012,7 @@ struct SettingsView: View {
     private struct PoPBaselineBucket {
         var bestByCode: [String: Int] = [:]
         var worstByCode: [String: Int] = [:]
+        var samplesByCode: [String: [Int]] = [:]
         var endpointsByCode: [String: Set<String>] = [:]
         var baselineCountsByCode: [String: Int] = [:]
         mutating func record(colo rawColo: String?, latencyMS: Int?, endpointID: String) {
@@ -1016,6 +1020,7 @@ struct SettingsView: View {
                   raw.count == 3,
                   let ms = latencyMS, ms > 0 else { return }
             endpointsByCode[raw, default: []].insert(endpointID)
+            samplesByCode[raw, default: []].append(ms)
             if let prev = bestByCode[raw] {
                 bestByCode[raw] = min(prev, ms)
             } else {
@@ -1031,6 +1036,7 @@ struct SettingsView: View {
             let code = summary.code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             guard code.count == 3, summary.minLatencyMS > 0 else { return }
             let hi = max(summary.minLatencyMS, summary.maxLatencyMS)
+            samplesByCode[code, default: []].append(summary.representativeLatencyMS)
             if let prev = bestByCode[code] {
                 bestByCode[code] = min(prev, summary.minLatencyMS)
             } else {
@@ -1047,10 +1053,13 @@ struct SettingsView: View {
             var out: [String: UserSettings.PoPLatencySummary] = [:]
             for (code, minMs) in bestByCode {
                 let count = max(endpointsByCode[code]?.count ?? 0, baselineCountsByCode[code] ?? 0)
+                let sortedSamples = (samplesByCode[code] ?? []).sorted()
+                let medianMs = sortedSamples.isEmpty ? nil : sortedSamples[sortedSamples.count / 2]
                 out[code] = UserSettings.PoPLatencySummary(
                     code: code,
                     minLatencyMS: minMs,
                     maxLatencyMS: worstByCode[code] ?? minMs,
+                    medianLatencyMS: medianMs,
                     nodeCount: max(1, count)
                 )
             }

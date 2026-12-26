@@ -185,6 +185,39 @@ final class NodeQualityTests: XCTestCase {
         XCTAssertEqual(high6.excludeBottom, 3)
     }
 
+    func testPoPQuickSelectRecommendationsEnforcesLatencyGuardAndConsistentExclusion() throws {
+        // Reproduces real-device screenshot: SIN is fast (180ms), while AMS (2999ms), SJC (2146ms), LAX (2005ms) are slow.
+        // Even if AMS had a single lucky low minLatencyMS (150ms), median/representative latency keeps AMS out of preferred
+        // and accurately selects AMS + SJC as the 2 slowest PoPs to exclude.
+        let summaries = [
+            UserSettings.PoPLatencySummary(code: "SIN", minLatencyMS: 90, maxLatencyMS: 307, medianLatencyMS: 180, nodeCount: 6),
+            UserSettings.PoPLatencySummary(code: "AMS", minLatencyMS: 150, maxLatencyMS: 2999, medianLatencyMS: 2999, nodeCount: 7),
+            UserSettings.PoPLatencySummary(code: "SJC", minLatencyMS: 800, maxLatencyMS: 2146, medianLatencyMS: 2146, nodeCount: 4),
+            UserSettings.PoPLatencySummary(code: "LAX", minLatencyMS: 750, maxLatencyMS: 2005, medianLatencyMS: 2005, nodeCount: 2),
+        ]
+        let recs = UserSettings.PoPCatalog.quickSelectRecommendations(summaries: summaries, strength: .medium)
+        XCTAssertEqual(recs.preferred, ["SIN"])
+        XCTAssertEqual(recs.excluded, ["AMS", "SJC"])
+        XCTAssertTrue(Set(recs.preferred).isDisjoint(with: Set(recs.excluded)))
+
+        // When 2 PoPs are both genuinely fast (within max(best+120, best*2.0)), both are selected as preferred.
+        let balanced = [
+            UserSettings.PoPLatencySummary(code: "SIN", minLatencyMS: 80, maxLatencyMS: 120, medianLatencyMS: 95, nodeCount: 4),
+            UserSettings.PoPLatencySummary(code: "HKG", minLatencyMS: 100, maxLatencyMS: 160, medianLatencyMS: 125, nodeCount: 3),
+            UserSettings.PoPLatencySummary(code: "SJC", minLatencyMS: 900, maxLatencyMS: 1400, medianLatencyMS: 1100, nodeCount: 2),
+            UserSettings.PoPLatencySummary(code: "AMS", minLatencyMS: 1100, maxLatencyMS: 1800, medianLatencyMS: 1500, nodeCount: 2),
+        ]
+        let balancedRecs = UserSettings.PoPCatalog.quickSelectRecommendations(summaries: balanced, strength: .medium)
+        XCTAssertEqual(balancedRecs.preferred, ["SIN", "HKG"])
+        XCTAssertEqual(balancedRecs.excluded, ["AMS", "SJC"])
+
+        // Legacy persisted PoPLatencySummary JSON without `medianLatencyMS` decodes cleanly and falls back to `minLatencyMS`.
+        let legacyJSON = #"{"code":"SIN","minLatencyMS":88,"maxLatencyMS":210,"nodeCount":3}"#
+        let decoded = try JSONDecoder().decode(UserSettings.PoPLatencySummary.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decoded.medianLatencyMS)
+        XCTAssertEqual(decoded.representativeLatencyMS, 88)
+    }
+
     func testExplicitPreferredPoPCodesOverrideDefaultRegionOrder() throws {
         func makePoP(_ ip: String, _ ms: Int32, _ colo: String) -> ProbeResult {
             var r = ProbeResult(endpoint: WARPEndpoint(host: ip, port: 2408, kind: .wg),

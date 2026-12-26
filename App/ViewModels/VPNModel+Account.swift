@@ -204,33 +204,7 @@ extension VPNModel {
     func syncAndRefreshPersonalAccountFromHome() {
         guard settings.accountMode == .personal else { return }
         guard !syncingPersonalAccount, !scanning, !switching, !authorizingVPN, !measuring, !disconnectingForOptimization else { return }
-        guard let account = personalAccount, account.isRegistered else {
-            errorMessage = "当前未绑定专属账号，请先前往「设置 → 节点账号」登录或导入。"
-            return
-        }
-        errorMessage = nil
-        message = "正在从 Cloudflare 同步个人账号配置…"
-        let targetFingerprint = account.identityFingerprint
-        let syncToken = UUID()
-        personalAccountHomeSyncTaskToken = syncToken
-        personalAccountHomeSyncTask?.cancel()
-        personalAccountHomeSyncTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                if self.personalAccountHomeSyncTaskToken == syncToken {
-                    self.personalAccountHomeSyncTask = nil
-                }
-            }
-            if account.origin != .imported && !account.token.isEmpty {
-                await self.syncPersonalAccountStatusIfNeeded(force: true)
-            }
-            guard !Task.isCancelled,
-                  self.errorMessage == nil,
-                  self.settings.accountMode == .personal,
-                  self.personalAccount?.identityFingerprint == targetFingerprint else { return }
-            self.autoProtocolAttempted.removeAll()
-            self.startPreparation(force: true, allowOptimization: true, allowWhileConnected: self.connected)
-        }
+        confirmReselectNodesFromHome(syncPersonalAccount: true)
     }
 
     func syncPersonalAccountStatusIfNeeded(force: Bool = false) async {

@@ -608,7 +608,9 @@ extension VPNModel {
                 if !ready.reusedCache {
                         progress = .init(stage: .ready, fraction: 1, title: "优选已完成", detail: message)
                     holdOptimizationCompletionBanner(progress)
-                    if settings.autoConnectAfterOptimization { pendingAutoConnect = ticket }
+                    let forceReconnect = reconnectAfterForcedReselect
+                    reconnectAfterForcedReselect = false
+                    if ForcedReselectReconnectPolicy.shouldAutoConnect(wasActiveBeforeReselect: forceReconnect, userAutoConnectSetting: settings.autoConnectAfterOptimization) { pendingAutoConnect = ticket }
                 }
                 if connected {
                     if let currentEP = runtimeState?.endpoint { selected = currentEP }
@@ -620,6 +622,7 @@ extension VPNModel {
                 applyRefreshBenchmarkIfNeeded(family: family, configuration: configuration)
             } catch {
                 guard generation == ticket else { return }
+                reconnectAfterForcedReselect = false
                 if Task.isCancelled || error is CancellationError {
                     pendingAutoConnect = nil
                     message = "已暂停，已完成的探测已保存；回来后会继续优选"
@@ -653,6 +656,7 @@ extension VPNModel {
                 }
             } else {
                 pendingAutoConnect = nil
+                reconnectAfterForcedReselect = false
             }
         }
     }
@@ -941,7 +945,9 @@ extension VPNModel {
                 resumablePreparation = false
                 errorMessage = nil
                 appFailedEndpoints.removeAll()
-                if settings.autoConnectAfterOptimization && (preloadedKind == nil || force) {
+                let forceReconnect = reconnectAfterForcedReselect
+                reconnectAfterForcedReselect = false
+                if (preloadedKind == nil || force) && ForcedReselectReconnectPolicy.shouldAutoConnect(wasActiveBeforeReselect: forceReconnect, userAutoConnectSetting: settings.autoConnectAfterOptimization) {
                     pendingAutoConnect = ticket
                 }
                 let summary = dualComparisonSummary(winner: winner, family: family, failed: failedProtocols)
@@ -963,6 +969,7 @@ extension VPNModel {
                 }
             } else {
                 pendingAutoConnect = nil
+                reconnectAfterForcedReselect = false
             }
             let fallbackSecondary: WARPProtocol? = deferredSecondaryProtocol ?? {
                 guard failedProtocols.count == 1,
@@ -1191,7 +1198,7 @@ extension VPNModel {
 
     /// Runs lightweight all-subnet PoP discovery for `PoPPickerSheet` without disconnecting VPN or altering `NodeCache`.
     @MainActor
-    func discoverPoPs(onProgress: @escaping @MainActor (Int, Int) -> Void) async -> String? {
+    func discoverPoPs(onProgress: @escaping @MainActor (Int, Int, [String: UserSettings.PoPLatencySummary]) -> Void) async -> String? {
         guard !scanning && !switching && !measuring && !authorizingVPN && !stoppingConnection && !discoveringPoPs else {
             return "当前正在优选或切换连接，请稍后再试"
         }
@@ -1214,7 +1221,7 @@ extension VPNModel {
         let iface = connected ? resolvedPhysicalInterface() : nil
         Diagnostics.record("pop-discovery started protocol=\(account.kind.rawValue) family=\(probeSettings.addressFamily.rawValue) bound=\(iface ?? "default")", process: "app")
         let discoveredCount = LockedBox<Int>(0)
-        let discoveredBuckets = LockedBox<[String: (minMS: Int, maxMS: Int, endpoints: Set<String>)]>([:])
+        let discoveredBuckets = LockedBox<[String: (samples: [Int], endpoints: Set<String>)]>([:])
         do {
             try await EndpointProbe.discoverPoPs(
                 account: account,
@@ -1229,9 +1236,8 @@ extension VPNModel {
                         let colo = loc.colo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                         if colo.count == 3, ms > 0 {
                             discoveredBuckets.withLock { map in
-                                var entry = map[colo] ?? (minMS: ms, maxMS: ms, endpoints: [])
-                                entry.minMS = min(entry.minMS, ms)
-                                entry.maxMS = max(entry.maxMS, ms)
+                                var entry = map[colo] ?? (samples: [], endpoints: [])
+                                entry.samples.append(ms)
                                 entry.endpoints.insert(ep.id)
                                 map[colo] = entry
                             }
@@ -1243,17 +1249,33 @@ extension VPNModel {
                             exitIP: loc.ip
                         )
                     }
-                    onProgress(done, total)
+                    let liveSnapshot = discoveredBuckets.get()
+                    var liveSummaries: [String: UserSettings.PoPLatencySummary] = [:]
+                    for (code, bucket) in liveSnapshot where !bucket.samples.isEmpty {
+                        let sorted = bucket.samples.sorted()
+                        let med = sorted[sorted.count / 2]
+                        liveSummaries[code] = UserSettings.PoPLatencySummary(
+                            code: code,
+                            minLatencyMS: sorted.first ?? med,
+                            maxLatencyMS: sorted.last ?? med,
+                            medianLatencyMS: med,
+                            nodeCount: max(1, bucket.endpoints.count)
+                        )
+                    }
+                    onProgress(done, total, liveSummaries)
                 }
             }
             let freshBuckets = discoveredBuckets.get()
             if !freshBuckets.isEmpty {
                 var summaries: [String: UserSettings.PoPLatencySummary] = [:]
-                for (code, bucket) in freshBuckets {
+                for (code, bucket) in freshBuckets where !bucket.samples.isEmpty {
+                    let sorted = bucket.samples.sorted()
+                    let med = sorted[sorted.count / 2]
                     summaries[code] = UserSettings.PoPLatencySummary(
                         code: code,
-                        minLatencyMS: bucket.minMS,
-                        maxLatencyMS: bucket.maxMS,
+                        minLatencyMS: sorted.first ?? med,
+                        maxLatencyMS: sorted.last ?? med,
+                        medianLatencyMS: med,
                         nodeCount: max(1, bucket.endpoints.count)
                     )
                 }
@@ -1384,16 +1406,32 @@ extension VPNModel {
         startPreparation(force: true, allowOptimization: true, allowWhileConnected: false)
     }
 
-    /// Confirms node reselection from the home cache card: disconnects cleanly if active,
-    /// preserves the WARP identity keys, re-optimizes nodes, and reconnects automatically.
-    func confirmReselectNodesFromHome() {
-        guard canOptimize, !scanning, !disconnectingForOptimization else { return }
+    /// Confirms node reselection (or personal-account sync + refresh) from the home screen:
+    /// disconnects cleanly if active, optionally syncs the personal account directly over the physical
+    /// network (never blocked by a blackholed tunnel), re-optimizes fresh nodes, and auto-reconnects
+    /// whenever VPN was active prior to the refresh.
+    func confirmReselectNodesFromHome(syncPersonalAccount: Bool = false) {
+        guard canOptimize, !scanning, !syncingPersonalAccount, !disconnectingForOptimization else { return }
         if connected && isIncludeAllNetworksActive {
             let text: LocalizedText = "全局强力锁网模式下请先断开 VPN 再重新优选"
             message = text
             errorMessage = text.localized(in: settings.language)
             return
         }
+        let expectedPersonalFingerprint: String?
+        if syncPersonalAccount {
+            guard settings.accountMode == .personal else { return }
+            guard let account = personalAccount, account.isRegistered else {
+                errorMessage = "当前未绑定专属账号，请先前往「设置 → 节点账号」登录或导入。"
+                return
+            }
+            expectedPersonalFingerprint = account.identityFingerprint
+        } else {
+            expectedPersonalFingerprint = nil
+        }
+        let wasActiveBeforeReselect = active || status == .connecting || status == .reasserting
+        personalAccountHomeSyncTask?.cancel()
+        personalAccountHomeSyncTask = nil
         resetIdentityTask?.cancel()
         completionDismissTask?.cancel()
         completionDismissTask = nil
@@ -1413,19 +1451,28 @@ extension VPNModel {
         scanning = false
         completedOptimizationStage = nil
         resumablePreparation = false
+        reconnectAfterForcedReselect = false
         autoProtocolAttempted.removeAll()
         errorMessage = nil
         disconnectingForOptimization = true
-        message = active ? "已发起节点重选，完成后将自动重连" : "正在重新优选节点，完成后将自动连接"
-        Diagnostics.record("reselectNodes started active=\(active) status=\(status.rawValue)", process: "app")
+        if syncPersonalAccount {
+            message = wasActiveBeforeReselect ? "正在断开并同步个人账号，优选后将自动重连…" : "正在从 Cloudflare 同步个人账号配置…"
+        } else {
+            message = wasActiveBeforeReselect ? "已发起节点重选，完成后将自动重连" : "正在重新优选节点"
+        }
+        Diagnostics.record("reselectNodes started active=\(active) status=\(status.rawValue) syncPersonal=\(syncPersonalAccount)", process: "app")
         let resetToken = UUID()
         resetIdentityTaskToken = resetToken
         resetIdentityTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            var handedOffToPreparation = false
             defer {
                 if self.resetIdentityTaskToken == resetToken {
                     self.disconnectingForOptimization = false
                     self.resetIdentityTask = nil
+                }
+                if !handedOffToPreparation {
+                    self.reconnectAfterForcedReselect = false
                 }
             }
             await self.awaitTaskWithTimeout(prevPreparationTask, label: "reselect.preparation")
@@ -1455,8 +1502,26 @@ extension VPNModel {
                 Diagnostics.record("reselectNodes aborted cancelled=\(Task.isCancelled) active=\(self.active) hasConnTask=\(self.connectionTask != nil)", process: "app")
                 return
             }
+            if syncPersonalAccount {
+                guard self.settings.accountMode == .personal,
+                      let account = self.personalAccount,
+                      account.isRegistered,
+                      account.identityFingerprint == expectedPersonalFingerprint else { return }
+                if account.origin != .imported && !account.token.isEmpty {
+                    self.message = "正在从 Cloudflare 同步个人账号配置…"
+                    await self.syncPersonalAccountStatusIfNeeded(force: true)
+                }
+                guard !Task.isCancelled,
+                      self.errorMessage == nil,
+                      self.settings.accountMode == .personal,
+                      self.personalAccount?.identityFingerprint == expectedPersonalFingerprint,
+                      !self.active,
+                      self.connectionTask == nil else { return }
+            }
+            self.reconnectAfterForcedReselect = wasActiveBeforeReselect
+            handedOffToPreparation = true
             self.disconnectingForOptimization = false
-            Diagnostics.record("reselectNodes ready -> startPreparation(force: true)", process: "app")
+            Diagnostics.record("reselectNodes ready -> startPreparation(force: true) autoReconnect=\(wasActiveBeforeReselect)", process: "app")
             self.startPreparation(force: true, allowOptimization: true, allowWhileConnected: false)
         }
     }

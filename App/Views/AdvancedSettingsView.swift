@@ -217,6 +217,9 @@ struct PoPPickerSheet: View {
 
     private static func sortSummaries(_ map: [String: UserSettings.PoPLatencySummary]) -> [UserSettings.PoPLatencySummary] {
         map.values.sorted { lhs, rhs in
+            if lhs.representativeLatencyMS != rhs.representativeLatencyMS {
+                return lhs.representativeLatencyMS < rhs.representativeLatencyMS
+            }
             if lhs.minLatencyMS != rhs.minLatencyMS { return lhs.minLatencyMS < rhs.minLatencyMS }
             return lhs.code < rhs.code
         }
@@ -262,24 +265,11 @@ struct PoPPickerSheet: View {
     }
 
     private var quickSelectCodes: [String] {
-        switch mode {
-        case .preferred:
-            let k = quickQuota.preferTop
-            guard k > 0 else { return [] }
-            return sortedMeasuredPoPs.prefix(k).map(\.code)
-        case .excluded:
-            let m = quickQuota.excludeBottom
-            guard m > 0 else { return [] }
-            let protected = Set(sortedMeasuredPoPs.prefix(quickQuota.preferTop).map(\.code))
-            return sortedMeasuredPoPs
-                .filter { !protected.contains($0.code) }
-                .sorted { lhs, rhs in
-                    if lhs.maxLatencyMS != rhs.maxLatencyMS { return lhs.maxLatencyMS > rhs.maxLatencyMS }
-                    return lhs.code < rhs.code
-                }
-                .prefix(m)
-                .map(\.code)
-        }
+        let recs = UserSettings.PoPCatalog.quickSelectRecommendations(
+            summaries: sortedMeasuredPoPs,
+            strength: strength
+        )
+        return mode == .preferred ? recs.preferred : recs.excluded
     }
 
     private var quickButtonTitle: String {
@@ -310,7 +300,7 @@ struct PoPPickerSheet: View {
     }
 
     private func displayLatencyMS(for summary: UserSettings.PoPLatencySummary) -> Int {
-        mode == .preferred ? summary.minLatencyMS : summary.maxLatencyMS
+        summary.representativeLatencyMS
     }
 
     private func computeSortedItems(for group: UserSettings.PoPGroup) -> [UserSettings.PoPItem] {
@@ -667,8 +657,8 @@ struct PoPPickerSheet: View {
     private func regionHeader(_ group: UserSettings.PoPGroup) -> some View {
         let groupStats = group.items.compactMap { summaries[$0.code] }
         let headerMs = mode == .preferred
-            ? groupStats.map(\.minLatencyMS).min()
-            : groupStats.map(\.maxLatencyMS).max()
+            ? groupStats.map(\.representativeLatencyMS).min()
+            : groupStats.map(\.representativeLatencyMS).max()
         let totalNodes = groupStats.reduce(0) { $0 + $1.nodeCount }
         HStack(spacing: 6) {
             Text(t(LocalizedText(group.title)))

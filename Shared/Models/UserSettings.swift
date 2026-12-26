@@ -415,6 +415,61 @@ struct UserSettings: Codable, Equatable, Sendable {
             return (preferTop, excludeBottom)
         }
 
+        /// Latency-guarded, single-metric quick-select recommendations for PoPPickerSheet.
+        /// Uses `representativeLatencyMS` (median with min fallback) consistently for both
+        /// "pick fastest" and "exclude slowest":
+        /// - Fastest #1 is always included; subsequent preferred cities must stay within
+        ///   `max(best + 120ms, best * 2.0)` so slow detour PoPs are never force-added to preferred.
+        /// - Excluded cities protect only the actually-qualified preferred set (at least fastest #1)
+        ///   and rank the rest strictly from slowest to fastest `representativeLatencyMS`.
+        static func quickSelectRecommendations(
+            summaries: [UserSettings.PoPLatencySummary],
+            strength: UserSettings.Strength
+        ) -> (preferred: [String], excluded: [String]) {
+            let sorted = summaries
+                .filter { $0.representativeLatencyMS > 0 }
+                .sorted { lhs, rhs in
+                    if lhs.representativeLatencyMS != rhs.representativeLatencyMS {
+                        return lhs.representativeLatencyMS < rhs.representativeLatencyMS
+                    }
+                    if lhs.minLatencyMS != rhs.minLatencyMS { return lhs.minLatencyMS < rhs.minLatencyMS }
+                    return lhs.code < rhs.code
+                }
+            let quota = quickSelectCounts(measuredCount: sorted.count, strength: strength)
+            guard !sorted.isEmpty else { return ([], []) }
+
+            var preferred: [String] = []
+            if quota.preferTop > 0, let first = sorted.first {
+                preferred.append(first.code)
+                let best = first.representativeLatencyMS
+                let ceiling = max(best + 120, Int(Double(best) * 2.0))
+                for item in sorted.dropFirst() where preferred.count < quota.preferTop {
+                    if item.representativeLatencyMS <= ceiling {
+                        preferred.append(item.code)
+                    }
+                }
+            }
+
+            let protected = Set(preferred.isEmpty ? sorted.prefix(1).map(\.code) : preferred)
+            let excluded: [String]
+            if quota.excludeBottom > 0 {
+                excluded = sorted
+                    .filter { !protected.contains($0.code) }
+                    .sorted { lhs, rhs in
+                        if lhs.representativeLatencyMS != rhs.representativeLatencyMS {
+                            return lhs.representativeLatencyMS > rhs.representativeLatencyMS
+                        }
+                        if lhs.maxLatencyMS != rhs.maxLatencyMS { return lhs.maxLatencyMS > rhs.maxLatencyMS }
+                        return lhs.code < rhs.code
+                    }
+                    .prefix(quota.excludeBottom)
+                    .map(\.code)
+            } else {
+                excluded = []
+            }
+            return (preferred, excluded)
+        }
+
         static func sanitizeExcludedPoPs(_ codes: [String]) -> [String] {
             var seen = Set<String>()
             var out: [String] = []
@@ -437,12 +492,24 @@ struct UserSettings: Codable, Equatable, Sendable {
         let code: String
         let minLatencyMS: Int
         let maxLatencyMS: Int
+        let medianLatencyMS: Int?
         let nodeCount: Int
 
-        init(code: String, minLatencyMS: Int, maxLatencyMS: Int? = nil, nodeCount: Int) {
+        var representativeLatencyMS: Int {
+            if let med = medianLatencyMS, med > 0 { return med }
+            return minLatencyMS
+        }
+
+        init(code: String, minLatencyMS: Int, maxLatencyMS: Int? = nil, medianLatencyMS: Int? = nil, nodeCount: Int) {
             self.code = code
             self.minLatencyMS = minLatencyMS
-            self.maxLatencyMS = max(minLatencyMS, maxLatencyMS ?? minLatencyMS)
+            let hi = max(minLatencyMS, maxLatencyMS ?? minLatencyMS)
+            self.maxLatencyMS = hi
+            if let med = medianLatencyMS, med > 0 {
+                self.medianLatencyMS = min(max(med, minLatencyMS), hi)
+            } else {
+                self.medianLatencyMS = nil
+            }
             self.nodeCount = nodeCount
         }
     }

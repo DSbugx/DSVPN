@@ -48,7 +48,13 @@ struct ContentView: View {
             return t("将重新测速优选当前协议的可用线路（保留设备身份），完成后自动连接。")
         case .refreshPersonalAccount:
             if model.personalAccount?.origin == .imported {
+                if model.active {
+                    return t("当前为手动导入的个人凭证，将先短暂断开当前连接，跳过远端同步并重新测速优选可用线路，完成后自动重连。")
+                }
                 return t("当前为手动导入的个人凭证，将跳过远端同步并重新测速优选可用线路。")
+            }
+            if model.active {
+                return t("将先短暂断开当前连接，向 Cloudflare 同步个人账号最新配置与下发端点并重新测速优选（不会注销账号），完成后自动重连。")
             }
             return t("将向 Cloudflare 同步当前个人账号的最新配置与下发端点，并重新测速优选可用线路（不会注销账号）。")
         case .refreshAnyTLSSubscription:
@@ -214,7 +220,7 @@ struct ContentView: View {
                     .accessibilityLabel(t(model.anytlsReadiness.canRefreshRemote ? "重新获取订阅节点" : "重新测速优选"))
                     .accessibilityIdentifier("refreshAnyTLSButton")
                 } else if model.settings.accountMode == .personal {
-                    let isSyncSpinning = model.syncingPersonalAccount || model.scanning
+                    let isSyncSpinning = model.syncingPersonalAccount || model.scanning || model.disconnectingForOptimization
                     let isSyncDisabled = isSyncSpinning || model.preparingApp || model.authorizingVPN || model.switching || model.measuring || model.disconnectingForOptimization
                     Button {
                         DSHaptics.tap()

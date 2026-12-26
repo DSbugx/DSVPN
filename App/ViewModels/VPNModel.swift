@@ -176,6 +176,7 @@ final class VPNModel {
     @ObservationIgnored var silentVerifyTaskToken = UUID()
     @ObservationIgnored var resetIdentityTaskToken = UUID()
     @ObservationIgnored var personalAccountHomeSyncTaskToken = UUID()
+    @ObservationIgnored var reconnectAfterForcedReselect = false
     @ObservationIgnored var resetIdentityTask: Task<Void, Never>?
     @ObservationIgnored var completionDismissTask: Task<Void, Never>?
     var registrationCooldownSeconds: Int = 0

@@ -1185,6 +1185,15 @@ enum WatchdogHandoverGracePolicy {
     }
 }
 
+/// Determines whether optimization triggered by home reselect / personal-account refresh should
+/// automatically reconnect VPN upon completion, even when the global `autoConnectAfterOptimization`
+/// toggle is disabled (preserving the user's pre-refresh connected state without connecting when idle).
+enum ForcedReselectReconnectPolicy {
+    static func shouldAutoConnect(wasActiveBeforeReselect: Bool, userAutoConnectSetting: Bool) -> Bool {
+        wasActiveBeforeReselect || userAutoConnectSetting
+    }
+}
+
 enum StallIdleGapPolicy {
     static let maxIdleGapSeconds: TimeInterval = 30.0
     static let maxIdleGapMs: UInt64 = 30_000

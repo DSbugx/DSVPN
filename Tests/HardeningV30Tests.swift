@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "8.6.3")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "8.6.7")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -778,6 +778,15 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertFalse(WatchdogHandoverGracePolicy.isInQuietGrace(handoverUptime: 1000.0, now: 1012.0))
         XCTAssertFalse(WatchdogHandoverGracePolicy.isInQuietGrace(handoverUptime: nil, now: 1005.0))
         XCTAssertFalse(WatchdogHandoverGracePolicy.isInQuietGrace(handoverUptime: 1000.0, now: .infinity))
+    }
+
+    func testForcedReselectReconnectPolicyPreservesPriorConnectionState() {
+        // Active VPN disconnected for refresh/reselect MUST auto-reconnect even if autoConnectAfterOptimization is off.
+        XCTAssertTrue(ForcedReselectReconnectPolicy.shouldAutoConnect(wasActiveBeforeReselect: true, userAutoConnectSetting: false))
+        XCTAssertTrue(ForcedReselectReconnectPolicy.shouldAutoConnect(wasActiveBeforeReselect: true, userAutoConnectSetting: true))
+        // Idle disconnected VPN respects the user's autoConnectAfterOptimization toggle.
+        XCTAssertFalse(ForcedReselectReconnectPolicy.shouldAutoConnect(wasActiveBeforeReselect: false, userAutoConnectSetting: false))
+        XCTAssertTrue(ForcedReselectReconnectPolicy.shouldAutoConnect(wasActiveBeforeReselect: false, userAutoConnectSetting: true))
     }
 
     func testStallIdleGapPolicyResetsStaleAnchorAfterQuietPeriod() {
