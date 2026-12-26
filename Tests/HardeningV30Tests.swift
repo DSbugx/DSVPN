@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "8.7.3")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "8.7.5")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -981,6 +981,49 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertEqual(legacyMeas.latencyMS, 180)
         XCTAssertNil(legacyMeas.udpHandshakeMS)
         XCTAssertNil(legacyMeas.tunnelLatencyMS)
+    }
+
+    func testIdleNATRefreshPolicyRequiresIdleAndActiveFailureEvidence() {
+        XCTAssertFalse(IdleNATRefreshPolicy.shouldFastRefresh(
+            isAnyTLS: false, alreadyRefreshedForCurrentStall: false,
+            lastRxAgeMS: 95_000, stallDurationSeconds: 10.0, txDeltaSinceStall: 0,
+            dnsProxyTimeoutsIncreased: false, lastRefreshBootTime: 0, nowBootTime: 500
+        ))
+        XCTAssertTrue(IdleNATRefreshPolicy.shouldFastRefresh(
+            isAnyTLS: false, alreadyRefreshedForCurrentStall: false,
+            lastRxAgeMS: 95_000, stallDurationSeconds: 0, txDeltaSinceStall: 0,
+            dnsProxyTimeoutsIncreased: true, lastRefreshBootTime: 0, nowBootTime: 500
+        ))
+        XCTAssertTrue(IdleNATRefreshPolicy.shouldFastRefresh(
+            isAnyTLS: false, alreadyRefreshedForCurrentStall: false,
+            lastRxAgeMS: 65_000, stallDurationSeconds: 3.0, txDeltaSinceStall: 3,
+            dnsProxyTimeoutsIncreased: false, lastRefreshBootTime: 0, nowBootTime: 500
+        ))
+        XCTAssertFalse(IdleNATRefreshPolicy.shouldFastRefresh(
+            isAnyTLS: false, alreadyRefreshedForCurrentStall: false,
+            lastRxAgeMS: 15_000, stallDurationSeconds: 4.0, txDeltaSinceStall: 5,
+            dnsProxyTimeoutsIncreased: true, lastRefreshBootTime: 0, nowBootTime: 500
+        ))
+        XCTAssertFalse(IdleNATRefreshPolicy.shouldFastRefresh(
+            isAnyTLS: true, alreadyRefreshedForCurrentStall: false,
+            lastRxAgeMS: 95_000, stallDurationSeconds: 4.0, txDeltaSinceStall: 5,
+            dnsProxyTimeoutsIncreased: true, lastRefreshBootTime: 0, nowBootTime: 500
+        ))
+        XCTAssertFalse(IdleNATRefreshPolicy.shouldFastRefresh(
+            isAnyTLS: false, alreadyRefreshedForCurrentStall: true,
+            lastRxAgeMS: 95_000, stallDurationSeconds: 4.0, txDeltaSinceStall: 5,
+            dnsProxyTimeoutsIncreased: true, lastRefreshBootTime: 0, nowBootTime: 500
+        ))
+        XCTAssertFalse(IdleNATRefreshPolicy.shouldFastRefresh(
+            isAnyTLS: false, alreadyRefreshedForCurrentStall: false,
+            lastRxAgeMS: 95_000, stallDurationSeconds: 4.0, txDeltaSinceStall: 5,
+            dnsProxyTimeoutsIncreased: true, lastRefreshBootTime: 480, nowBootTime: 500
+        ))
+        XCTAssertTrue(IdleNATRefreshPolicy.shouldFastRefresh(
+            isAnyTLS: false, alreadyRefreshedForCurrentStall: false,
+            lastRxAgeMS: 95_000, stallDurationSeconds: 4.0, txDeltaSinceStall: 5,
+            dnsProxyTimeoutsIncreased: true, lastRefreshBootTime: 469, nowBootTime: 500
+        ))
     }
 
     func testPhysicalDirectProbeHelperDNSAndFakeIPFiltering() {

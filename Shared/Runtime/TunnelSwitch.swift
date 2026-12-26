@@ -1185,6 +1185,41 @@ enum WatchdogHandoverGracePolicy {
     }
 }
 
+/// Fast-tracks a single non-penalized UDP socket refresh when an idle WireGuard/AWG tunnel
+/// (`lastRxAgeMs >= 60_000`) shows immediate active failure evidence (a fresh proxy DNS timeout
+/// or sustained outbound traffic with zero RX for >= 3.0s), eliminating 8-15s NAT-expiry freezes
+/// without disrupting healthy idle tunnels or polluting `WatchdogFlappingPolicy`.
+enum IdleNATRefreshPolicy {
+    static let minIdleRxAgeMS: UInt64 = 60_000
+    static let minStallDurationSeconds: TimeInterval = 3.0
+    static let minTxPackets: UInt64 = 3
+    static let cooldownSeconds: TimeInterval = 30.0
+
+    static func shouldFastRefresh(
+        isAnyTLS: Bool,
+        alreadyRefreshedForCurrentStall: Bool,
+        lastRxAgeMS: UInt64,
+        stallDurationSeconds: TimeInterval,
+        txDeltaSinceStall: UInt64,
+        dnsProxyTimeoutsIncreased: Bool,
+        lastRefreshBootTime: TimeInterval,
+        nowBootTime: TimeInterval
+    ) -> Bool {
+        guard !isAnyTLS,
+              !alreadyRefreshedForCurrentStall,
+              lastRxAgeMS >= minIdleRxAgeMS,
+              nowBootTime.isFinite,
+              lastRefreshBootTime.isFinite,
+              (lastRefreshBootTime <= 0 || (nowBootTime >= lastRefreshBootTime && nowBootTime - lastRefreshBootTime >= cooldownSeconds)) else {
+            return false
+        }
+        if dnsProxyTimeoutsIncreased {
+            return true
+        }
+        return stallDurationSeconds >= minStallDurationSeconds && txDeltaSinceStall >= minTxPackets
+    }
+}
+
 /// Determines whether optimization triggered by home reselect / personal-account refresh should
 /// automatically reconnect VPN upon completion, even when the global `autoConnectAfterOptimization`
 /// toggle is disabled (preserving the user's pre-refresh connected state without connecting when idle).
