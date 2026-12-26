@@ -247,6 +247,10 @@ extension VPNModel {
                         awgI1Preset: configuration.awgI1Preset
                     )
                     udpMatchesByID = Dictionary(matches.map { ($0.endpoint.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                    let udpNow = ProcessInfo.processInfo.systemUptime
+                    for match in matches where !match.retried && match.rttMS > 0 {
+                        self.lastUDPLatencyMS[match.endpoint.id] = (rttMS: match.rttMS, recordedAt: udpNow)
+                    }
                     let batch: [(WARPEndpoint, Int, ConnectionLocation?)] = allNodes.map { ep in
                         (ep, udpMatchesByID[ep.id]?.rttMS ?? -1, nil)
                     }
@@ -266,19 +270,36 @@ extension VPNModel {
                 var didAttemptSwitchFallback = false
                 var keptBaselineUDP: Int?
                 if switchIfLower {
-                    // Compare same-protocol UDP handshake RTTs and exclude retried nodes to avoid false low RTTs.
-                    // Because the active WARP endpoint is excluded from live UDP screening to protect the session counter,
-                    // fall back to the active node's recorded latency as the baseline rather than switching unconditionally.
-                    let baselineUDP: Int? = {
-                        if let m = udpMatchesByID[original.endpoint.id], m.rttMS > 0 { return m.rttMS }
-                        if let live = connectionLatency, live > 0 { return live }
-                        if let measured = measurements[original.endpoint.id]?.latencyMS, measured > 0 { return measured }
-                        if let med = results[original.endpoint.id]?.median, med > 0 { return Int(med) }
+                    // Prefer same-metric pure UDP baselines (live match or prior FastHandshakeScreener sample)
+                    // over HTTPS `connectionLatency` so the 70–110ms HTTPS-vs-UDP overhead never causes A<->B ping-pong.
+                    let baselineInfo: (delay: Int, kind: ConnectedLatencyNoticePolicy.BaselineKind)? = {
+                        if let m = udpMatchesByID[original.endpoint.id], !m.retried, m.rttMS > 0 {
+                            return (m.rttMS, .sameMetricUDP)
+                        }
+                        let sampleNow = ProcessInfo.processInfo.systemUptime
+                        if let cachedUDP = lastUDPLatencyMS[original.endpoint.id],
+                           let freshUDP = ConnectedLatencyNoticePolicy.freshUDPBaselineMS(
+                               sampleMS: cachedUDP.rttMS,
+                               recordedAt: cachedUDP.recordedAt,
+                               now: sampleNow
+                           ) {
+                            return (freshUDP, .sameMetricUDP)
+                        }
+                        if let live = connectionLatency, live > 0 {
+                            return (live, .crossMetricHTTPS)
+                        }
+                        if let measured = measurements[original.endpoint.id]?.latencyMS, measured > 0 {
+                            return (measured, .crossMetricHTTPS)
+                        }
+                        if let med = results[original.endpoint.id]?.median, med > 0 {
+                            return (Int(med), .crossMetricHTTPS)
+                        }
                         return nil
                     }()
+                    let baselineUDP = baselineInfo?.delay
                     let currentIsNearby = results[original.endpoint.id]?.isNearbyPoP ?? false
                     let bestCandidate: (endpoint: WARPEndpoint, delay: Int, isDetour: Bool)? = {
-                        guard let baseline = baselineUDP, baseline > 0 else { return nil }
+                        guard let info = baselineInfo, info.delay > 0 else { return nil }
                         return cached.results.compactMap { res -> (endpoint: WARPEndpoint, delay: Int, isDetour: Bool)? in
                             guard res.endpoint != original.endpoint,
                                   let match = udpMatchesByID[res.endpoint.id],
@@ -286,7 +307,8 @@ extension VPNModel {
                                   match.rttMS > 0,
                                   ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
                                       candidateDelayMS: match.rttMS,
-                                      baselineDelayMS: baseline,
+                                      baselineDelayMS: info.delay,
+                                      baselineKind: info.kind,
                                       candidateIsDetour: res.isDetourPoP,
                                       currentIsNearby: currentIsNearby
                                   ) else { return nil }

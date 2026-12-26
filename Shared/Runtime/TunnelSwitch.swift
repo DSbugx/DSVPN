@@ -1144,11 +1144,15 @@ enum WatchdogFlappingPolicy {
     /// even when individual stalls are spaced 4–6 minutes apart during peak congestion.
     static let mediumWindowSeconds: TimeInterval = 1_200.0
     static let mediumWindowMaxPriorRebuilds: Int = 3
+    /// Slow-chronic degradation window: 4th Stage-1 rebuild within 60 minutes escalates to Stage-2 failover
+    /// so nodes stalling every 15–19 minutes overnight do not linger for hours awaiting a total blackhole.
+    static let longWindowSeconds: TimeInterval = 3_600.0
+    static let longWindowMaxPriorRebuilds: Int = 3
 
     static func prune(_ uptimes: inout [TimeInterval], now: TimeInterval) {
         guard now.isFinite else { return }
         uptimes.removeAll { ts in
-            !ts.isFinite || (now >= ts && (now - ts) > mediumWindowSeconds)
+            !ts.isFinite || (now >= ts && (now - ts) > longWindowSeconds)
         }
     }
 
@@ -1156,12 +1160,16 @@ enum WatchdogFlappingPolicy {
         guard now.isFinite else { return false }
         var shortCount = 0
         var mediumCount = 0
+        var longCount = 0
         for ts in priorRebuildUptimes where ts.isFinite {
             let age = now >= ts ? (now - ts) : 0
             if age <= shortWindowSeconds { shortCount += 1 }
             if age <= mediumWindowSeconds { mediumCount += 1 }
+            if age <= longWindowSeconds { longCount += 1 }
         }
-        return shortCount >= shortWindowMaxPriorRebuilds || mediumCount >= mediumWindowMaxPriorRebuilds
+        return shortCount >= shortWindowMaxPriorRebuilds
+            || mediumCount >= mediumWindowMaxPriorRebuilds
+            || longCount >= longWindowMaxPriorRebuilds
     }
 }
 
@@ -1301,14 +1309,40 @@ enum RestoredTunnelFastPathPolicy {
 /// Keeps connected speedtest banner delays strictly aligned with the post-verification live delay
 /// shown on the header card and active node row, preventing pre-switch UDP probe vs. verified RTT drift.
 enum ConnectedLatencyNoticePolicy {
-    /// Minimum UDP-probe gain (ms) required before opportunistically hot-switching an already
-    /// connected tunnel, preventing cross-metric jitter (UDP handshake RTT vs. live HTTPS RTT)
-    /// from causing unnecessary session resets.
+    enum BaselineKind: Equatable, Sendable {
+        case sameMetricUDP
+        case crossMetricHTTPS
+    }
+
+    /// Minimum same-metric UDP-probe gain (ms) required before opportunistically hot-switching.
     static let minSwitchGainMS = 20
+    /// Maximum age (seconds) of a cached pure UDP baseline before it expires and falls back to live HTTPS,
+    /// preventing hours-old fast UDP samples from blocking switches when the active node later degrades.
+    static let udpBaselineMaxAgeSeconds: TimeInterval = 300.0
+
+    static func freshUDPBaselineMS(
+        sampleMS: Int?,
+        recordedAt: TimeInterval?,
+        now: TimeInterval
+    ) -> Int? {
+        guard let ms = sampleMS, ms > 0,
+              let ts = recordedAt, ts.isFinite, now.isFinite,
+              now >= ts, (now - ts) <= udpBaselineMaxAgeSeconds else {
+            return nil
+        }
+        return ms
+    }
+    /// Cross-metric guard when the active node has no pure UDP baseline and falls back to live HTTPS RTT:
+    /// prevents A <-> B ping-pong caused by the structural 70–110ms gap between 1-RTT UDP handshakes
+    /// and multi-RTT HTTPS tunnel verification.
+    static let crossMetricDegradedHTTPSFloorMS = 260
+    static let crossMetricMinGainMS = 80
+    static let crossMetricMaxCandidateUDPMS = 140
 
     static func shouldOpportunisticallySwitch(
         candidateDelayMS: Int,
         baselineDelayMS: Int,
+        baselineKind: BaselineKind = .sameMetricUDP,
         candidateIsDetour: Bool,
         currentIsNearby: Bool
     ) -> Bool {
@@ -1316,7 +1350,16 @@ enum ConnectedLatencyNoticePolicy {
         if currentIsNearby && candidateIsDetour {
             return false
         }
-        return baselineDelayMS - candidateDelayMS >= minSwitchGainMS
+        switch baselineKind {
+        case .sameMetricUDP:
+            return baselineDelayMS - candidateDelayMS >= minSwitchGainMS
+        case .crossMetricHTTPS:
+            guard baselineDelayMS >= crossMetricDegradedHTTPSFloorMS,
+                  candidateDelayMS < crossMetricMaxCandidateUDPMS else {
+                return false
+            }
+            return baselineDelayMS - candidateDelayMS >= crossMetricMinGainMS
+        }
     }
 
     static func resolvedSwitchNoticeDelays(

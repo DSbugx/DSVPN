@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "8.5.9")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "8.6.1")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -753,10 +753,22 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertEqual(slowChronic.count, 3)
         XCTAssertTrue(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: slowChronic, now: 1960))
 
-        // Rebuilds older than 1200s are pruned and do not trigger false escalation
-        WatchdogFlappingPolicy.prune(&chronic, now: 2600)
+        // Overnight slow-chronic degradation: 4th rebuild spaced 15–19 min apart (50 min total span)
+        // must escalate on the 60-minute long window rather than waiting hours for a total blackhole.
+        var overnightSlow: [TimeInterval] = [1000, 2158, 3078]
+        WatchdogFlappingPolicy.prune(&overnightSlow, now: 3963)
+        XCTAssertEqual(overnightSlow.count, 3)
+        XCTAssertTrue(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: overnightSlow, now: 3963))
+
+        // Healthy node with only 1 prior rebuild in 60 minutes (e.g. 2 rebuilds over 4 hours) must not escalate.
+        var healthyNight: [TimeInterval] = [1000]
+        WatchdogFlappingPolicy.prune(&healthyNight, now: 3949)
+        XCTAssertFalse(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: healthyNight, now: 3949))
+
+        // Rebuilds older than 3600s are pruned and do not trigger false escalation
+        WatchdogFlappingPolicy.prune(&chronic, now: 5000)
         XCTAssertTrue(chronic.isEmpty)
-        XCTAssertFalse(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: chronic, now: 2600))
+        XCTAssertFalse(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: chronic, now: 5000))
     }
 
     func testStallIdleGapPolicyResetsStaleAnchorAfterQuietPeriod() {
@@ -855,6 +867,28 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertTrue(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
             candidateDelayMS: 200, baselineDelayMS: 300, candidateIsDetour: true, currentIsNearby: false
         ))
+
+        // Cross-metric HTTPS fallback must NOT cause A<->B ping-pong on healthy nodes (e.g. 195ms HTTPS vs 86ms UDP).
+        XCTAssertFalse(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+            candidateDelayMS: 86, baselineDelayMS: 195, baselineKind: .crossMetricHTTPS, candidateIsDetour: false, currentIsNearby: true
+        ))
+        XCTAssertFalse(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+            candidateDelayMS: 127, baselineDelayMS: 205, baselineKind: .crossMetricHTTPS, candidateIsDetour: false, currentIsNearby: true
+        ))
+
+        // Cross-metric HTTPS fallback DOES switch when active node is clearly degraded (>= 260ms) and candidate UDP is fast (< 140ms).
+        XCTAssertTrue(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+            candidateDelayMS: 86, baselineDelayMS: 307, baselineKind: .crossMetricHTTPS, candidateIsDetour: false, currentIsNearby: true
+        ))
+        // Once switched, same-metric UDP baseline (86ms) prevents switching back to 127ms node.
+        XCTAssertFalse(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
+            candidateDelayMS: 127, baselineDelayMS: 86, baselineKind: .sameMetricUDP, candidateIsDetour: false, currentIsNearby: true
+        ))
+
+        // Cached pure UDP baseline is valid within 300s TTL and expires afterward so later degradation can switch.
+        XCTAssertEqual(ConnectedLatencyNoticePolicy.freshUDPBaselineMS(sampleMS: 86, recordedAt: 1000, now: 1250), 86)
+        XCTAssertNil(ConnectedLatencyNoticePolicy.freshUDPBaselineMS(sampleMS: 86, recordedAt: 1000, now: 1301))
+        XCTAssertNil(ConnectedLatencyNoticePolicy.freshUDPBaselineMS(sampleMS: 86, recordedAt: 1000, now: .infinity))
 
         // Invalid delays never switch.
         XCTAssertFalse(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
