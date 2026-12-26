@@ -2169,7 +2169,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogLastUdpIOErrors = health.udpIOErrors
             watchdogLastWgHandshakeFailures = health.wgHandshakeFailures
             watchdogLastProxyErrors = health.proxyErrors
-            watchdogLastDnsProxyTimeouts = errStats.dnsProxyTimeouts
+            if let dnsTo = errStats?.dnsProxyTimeouts { watchdogLastDnsProxyTimeouts = dnsTo }
             watchdogStallSinceUptime = nil
             watchdogLastTxActivityUptime = 0
             watchdogPostWakeGraceUptime = nil
@@ -2188,7 +2188,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogLastUdpIOErrors = health.udpIOErrors
             watchdogLastWgHandshakeFailures = health.wgHandshakeFailures
             watchdogLastProxyErrors = health.proxyErrors
-            watchdogLastDnsProxyTimeouts = errStats.dnsProxyTimeouts
+            if let dnsTo = errStats?.dnsProxyTimeouts { watchdogLastDnsProxyTimeouts = dnsTo }
             watchdogStallSinceUptime = nil
             watchdogLastTxActivityUptime = 0
             watchdogStage1RebuiltForStall = false
@@ -2201,7 +2201,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let wgHandshakeFailuresIncreased = health.wgHandshakeFailures > prevWgHandshakeFailures
         let prevProxyErrors = watchdogLastProxyErrors
         let proxyErrorsIncreased = activeGLaDOSNode != nil && health.proxyErrors > prevProxyErrors
-        let dnsProxyTimeoutsIncreased = errStats.dnsProxyTimeouts > watchdogLastDnsProxyTimeouts
+        let currentDnsProxyTimeouts = errStats?.dnsProxyTimeouts ?? watchdogLastDnsProxyTimeouts
+        let currentLastRxAgeMs = errStats?.lastRxAgeMs ?? 0
+        let dnsProxyTimeoutsIncreased = currentDnsProxyTimeouts > watchdogLastDnsProxyTimeouts
         let txIncreased = health.proxyTxPackets > watchdogLastTxPackets
             || health.proxyTxBytes > watchdogLastTxBytes
         if watchdogStallSinceUptime == nil {
@@ -2218,14 +2220,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogLastUdpIOErrors = health.udpIOErrors
             watchdogLastWgHandshakeFailures = health.wgHandshakeFailures
             watchdogLastProxyErrors = health.proxyErrors
-            watchdogLastDnsProxyTimeouts = errStats.dnsProxyTimeouts
+            watchdogLastDnsProxyTimeouts = currentDnsProxyTimeouts
             watchdogStage1RebuiltForStall = false
             watchdogIdleNATRefreshedForStall = false
             let bootNowFirst = Self.monotonicBootSeconds()
             if IdleNATRefreshPolicy.shouldFastRefresh(
                 isAnyTLS: activeGLaDOSNode != nil,
                 alreadyRefreshedForCurrentStall: watchdogIdleNATRefreshedForStall,
-                lastRxAgeMS: errStats.lastRxAgeMs,
+                lastRxAgeMS: currentLastRxAgeMs,
                 stallDurationSeconds: 0,
                 txDeltaSinceStall: 0,
                 dnsProxyTimeoutsIncreased: dnsProxyTimeoutsIncreased,
@@ -2235,7 +2237,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 watchdogIdleNATRefreshedForStall = true
                 watchdogLastIdleNATRefreshBootTime = bootNowFirst
                 nativeL3?.reconnectForWake(reason: "idle-nat-refresh", isExpensive: livePhysicalNetworkState().isExpensive, forceRebind: true)
-                Diagnostics.record("watchdog idle-nat fast refresh endpoint=\(current.effectiveEndpointID) rxAge=\(errStats.lastRxAgeMs)ms dnsTo=1", process: "tunnel")
+                Diagnostics.record("watchdog idle-nat fast refresh endpoint=\(current.effectiveEndpointID) rxAge=\(currentLastRxAgeMs)ms dnsTo=1", process: "tunnel")
             }
             return
         }
@@ -2291,7 +2293,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
            IdleNATRefreshPolicy.shouldFastRefresh(
                isAnyTLS: activeGLaDOSNode != nil,
                alreadyRefreshedForCurrentStall: watchdogIdleNATRefreshedForStall,
-               lastRxAgeMS: errStats.lastRxAgeMs,
+               lastRxAgeMS: currentLastRxAgeMs,
                stallDurationSeconds: now - stallSince,
                txDeltaSinceStall: txDeltaSinceStall,
                dnsProxyTimeoutsIncreased: dnsProxyTimeoutsIncreased,
@@ -2300,13 +2302,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
            ) {
             watchdogIdleNATRefreshedForStall = true
             watchdogLastIdleNATRefreshBootTime = bootNow
-            watchdogLastDnsProxyTimeouts = errStats.dnsProxyTimeouts
+            watchdogLastDnsProxyTimeouts = currentDnsProxyTimeouts
             nativeL3?.reconnectForWake(reason: "idle-nat-refresh", isExpensive: livePhysicalNetworkState().isExpensive, forceRebind: true)
-            Diagnostics.record("watchdog idle-nat fast refresh endpoint=\(current.effectiveEndpointID) rxAge=\(errStats.lastRxAgeMs)ms txDelta=\(txDeltaSinceStall) dnsTo=\(dnsProxyTimeoutsIncreased ? 1 : 0)", process: "tunnel")
+            Diagnostics.record("watchdog idle-nat fast refresh endpoint=\(current.effectiveEndpointID) rxAge=\(currentLastRxAgeMs)ms txDelta=\(txDeltaSinceStall) dnsTo=\(dnsProxyTimeoutsIncreased ? 1 : 0)", process: "tunnel")
             return
         }
         if dnsProxyTimeoutsIncreased {
-            watchdogLastDnsProxyTimeouts = errStats.dnsProxyTimeouts
+            watchdogLastDnsProxyTimeouts = currentDnsProxyTimeouts
         }
         let effectiveZeroRxCount = (watchdogConsecutiveZeroRxFailovers > 0 && bootNow - watchdogLastZeroRxFailoverBootTime <= 900.0)
             ? watchdogConsecutiveZeroRxFailovers
