@@ -50,6 +50,7 @@ enum EndpointProbe {
             return items.reduce(0) { $0 + ($1.isExcluded(by: excludedSet) ? 0 : 1) }
         }
         var probedIDs = Set(state.completed.map(\.endpoint.id))
+        let udpRTTByID = LockedBox<[String: Int]>([:])
         let minimumDesiredNodes = min(3, targetCount)
         while nonExcludedCount(state.completed) < poolTarget {
             try Task.checkCancellation()
@@ -118,6 +119,11 @@ enum EndpointProbe {
                         continue
                     }
                     try Task.checkCancellation()
+                    udpRTTByID.withLock { map in
+                        for match in udpMatches where !match.retried && match.rttMS > 0 {
+                            map[match.endpoint.id] = match.rttMS
+                        }
+                    }
                     let passed = WARPEndpoint.prioritizeSubnetDiversity(udpMatches.map(\.endpoint))
                     let ms = Int((now - waveStart) * 1000)
                     Diagnostics.record("Rust UDP wave tested=\(nodes.count) passed=\(passed.count) best=\(udpMatches.first?.rttMS ?? -1)ms elapsed=\(ms)ms tier=\(profile.tier) pacing=\(profile.pacingMicroseconds)us", process: "probe")
@@ -177,6 +183,7 @@ enum EndpointProbe {
                                 defer { session.close() }
                                 return try await retest(
                                     endpoint,
+                                    udpHandshakeMS: udpRTTByID.get()[endpoint.id],
                                     bridge: bridge,
                                     session: session,
                                     settings: settings,
@@ -242,7 +249,7 @@ enum EndpointProbe {
         case failed
     }
 
-    private static func retest(_ endpoint: WARPEndpoint, bridge: RustWARPProbeBridge, session: NodeQualityProbeSession, settings: UserSettings, deadline: TimeInterval, count: Int,
+    private static func retest(_ endpoint: WARPEndpoint, udpHandshakeMS: Int?, bridge: RustWARPProbeBridge, session: NodeQualityProbeSession, settings: UserSettings, deadline: TimeInterval, count: Int,
         targetCount: Int, journal: OptimizationJournal,
         progress: @Sendable (PreparationUpdate) async -> Void) async throws -> RetestOutcome {
         let tier = settings.strength
@@ -263,6 +270,9 @@ enum EndpointProbe {
             result?.exitCountry = loc.country
             result?.exitColo = loc.colo
             result?.exitIP = loc.ip
+        }
+        if let udpHandshakeMS, udpHandshakeMS > 0 {
+            result?.udpHandshakeMS = udpHandshakeMS
         }
         try Task.checkCancellation()
         let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(settings.excludedPoPCodes))

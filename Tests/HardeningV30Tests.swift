@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "8.7.0")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "8.7.3")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -960,6 +960,27 @@ final class HardeningV30Tests: XCTestCase {
             ),
             .genericLowest
         )
+    }
+
+    func testProbeResultAndNodeMeasurementDualLatencyCodableBackwardCompatibility() throws {
+        let ep = WARPEndpoint(host: "8.39.125.33", port: 2408, kind: .awg)
+        let probe = ProbeResult(endpoint: ep, samples: [176, 180], testedAt: Date(timeIntervalSince1970: 1_700_000_000), qualityVersion: 4, udpHandshakeMS: 74)
+        let encodedProbe = try JSONEncoder().encode(probe)
+        let decodedProbe = try JSONDecoder().decode(ProbeResult.self, from: encodedProbe)
+        XCTAssertEqual(decodedProbe.udpHandshakeMS, 74)
+        XCTAssertEqual(decodedProbe.median, 178)
+
+        let measurement = NodeMeasurement(latencyMS: 74, exitCountry: "SG", exitColo: "SIN", exitIP: "104.28.231.205", udpHandshakeMS: 74, tunnelLatencyMS: 176)
+        let encodedMeas = try JSONEncoder().encode(measurement)
+        let decodedMeas = try JSONDecoder().decode(NodeMeasurement.self, from: encodedMeas)
+        XCTAssertEqual(decodedMeas.udpHandshakeMS, 74)
+        XCTAssertEqual(decodedMeas.tunnelLatencyMS, 176)
+
+        let legacyMeasJSON = Data("{\"latencyMS\":180,\"exitColo\":\"SIN\"}".utf8)
+        let legacyMeas = try JSONDecoder().decode(NodeMeasurement.self, from: legacyMeasJSON)
+        XCTAssertEqual(legacyMeas.latencyMS, 180)
+        XCTAssertNil(legacyMeas.udpHandshakeMS)
+        XCTAssertNil(legacyMeas.tunnelLatencyMS)
     }
 
     func testPhysicalDirectProbeHelperDNSAndFakeIPFiltering() {

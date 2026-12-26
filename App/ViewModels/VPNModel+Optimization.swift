@@ -25,23 +25,20 @@ extension VPNModel {
         )
     }
 
-    /// Dual-latency view model for the currently active WARP node (Scheme A):
-    /// displays same-metric UDP handshake RTT as the primary pill and live in-tunnel HTTPS RTT underneath,
-    /// gracefully falling back to tunnel-only when no fresh UDP baseline exists.
-    func activeDualLatency(for endpoint: WARPEndpoint) -> (primaryMS: Int?, secondaryTunnelMS: Int?, primaryIsTunnelOnly: Bool)? {
-        guard connected, !isRunningGLaDOS, endpoint == displaySelected else { return nil }
-        let tunnelMS = connectionLatency.flatMap { $0 > 0 ? $0 : nil }
-        let udpMS = freshUDPBaselineMS(for: endpoint)
-        if let udpMS, let tunnelMS {
-            return (primaryMS: udpMS, secondaryTunnelMS: tunnelMS, primaryIsTunnelOnly: false)
+    /// Unified dual-latency view model for every WARP node row:
+    /// primary pill shows same-metric UDP handshake RTT, secondary line shows in-tunnel HTTPS RTT.
+    func dualLatency(for endpoint: WARPEndpoint) -> (udpMS: Int?, tunnelMS: Int?, isTimedOut: Bool) {
+        let measurement = measurements[endpoint.id]
+        let isActiveRow = connected && !isRunningGLaDOS && endpoint == displaySelected
+        if !isActiveRow, measurement?.latencyMS == -1 {
+            return (udpMS: nil, tunnelMS: nil, isTimedOut: true)
         }
-        if let tunnelMS {
-            return (primaryMS: tunnelMS, secondaryTunnelMS: nil, primaryIsTunnelOnly: true)
-        }
-        if let udpMS {
-            return (primaryMS: udpMS, secondaryTunnelMS: nil, primaryIsTunnelOnly: false)
-        }
-        return nil
+        let persistedUDP = (measurement?.udpHandshakeMS ?? results[endpoint.id]?.udpHandshakeMS).flatMap { $0 > 0 ? $0 : nil }
+        let udpMS = freshUDPBaselineMS(for: endpoint) ?? (udpBaselinesInvalidatedByHandover ? nil : persistedUDP)
+        let persistedTunnel = (measurement?.tunnelLatencyMS ?? results[endpoint.id]?.median.map(Int.init)).flatMap { $0 > 0 ? $0 : nil }
+        let liveTunnel = isActiveRow ? connectionLatency.flatMap { $0 > 0 ? $0 : nil } : nil
+        let tunnelMS = liveTunnel ?? persistedTunnel
+        return (udpMS: udpMS, tunnelMS: tunnelMS, isTimedOut: false)
     }
 
     func syncConnectionLatency() {
@@ -51,7 +48,9 @@ extension VPNModel {
             latencyMS: connectionLatency,
             exitCountry: connectionLocation?.country ?? existing?.exitCountry,
             exitColo: connectionLocation?.colo ?? existing?.exitColo,
-            exitIP: connectionLocation?.ip ?? existing?.exitIP
+            exitIP: connectionLocation?.ip ?? existing?.exitIP,
+            udpHandshakeMS: existing?.udpHandshakeMS ?? results[selected.id]?.udpHandshakeMS,
+            tunnelLatencyMS: connectionLatency > 0 ? connectionLatency : existing?.tunnelLatencyMS
         )
         do { try NodeMeasurementStore().save(measurements, for: cache) }
         catch { Diagnostics.record("could not save connected node latency: \(error.localizedDescription)", process: "app") }
@@ -275,6 +274,7 @@ extension VPNModel {
                         awgI1Preset: configuration.awgI1Preset
                     )
                     udpMatchesByID = Dictionary(matches.map { ($0.endpoint.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                    self.udpBaselinesInvalidatedByHandover = false
                     let udpNow = ProcessInfo.processInfo.systemUptime
                     for ep in allNodes {
                         if let match = udpMatchesByID[ep.id], !match.retried, match.rttMS > 0 {
@@ -286,9 +286,37 @@ extension VPNModel {
                     let batch: [(WARPEndpoint, Int, ConnectionLocation?)] = allNodes.map { ep in
                         (ep, udpMatchesByID[ep.id]?.rttMS ?? -1, nil)
                     }
-                    try self.recordLatencies(batch, cache: cached)
+                    try self.recordLatencies(batch, cache: cached, isUDPProbe: true)
                 } else {
-                    try await EndpointProbe.measureLatency(nodes: cached.results.map(\.endpoint), account: account, settings: configuration,
+                    let allNodes = cached.results.map(\.endpoint)
+                    self.showLatencyWave(allNodes)
+                    if let udpMatches = try? await FastHandshakeScreener.screen(
+                        endpoints: allNodes,
+                        account: account,
+                        timeout: 1.5,
+                        maxWinners: allNodes.count,
+                        bindInterface: nil,
+                        awgI1Preset: configuration.awgI1Preset
+                    ) {
+                        let byID = Dictionary(udpMatches.map { ($0.endpoint.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                        self.udpBaselinesInvalidatedByHandover = false
+                        let udpNow = ProcessInfo.processInfo.systemUptime
+                        for ep in allNodes {
+                            if let match = byID[ep.id], !match.retried, match.rttMS > 0 {
+                                self.lastUDPLatencyMS[ep.id] = UDPLatencySample(rttMS: match.rttMS, recordedAt: udpNow)
+                                var existing = self.measurements[ep.id] ?? NodeMeasurement()
+                                existing.udpHandshakeMS = match.rttMS
+                                self.measurements[ep.id] = existing
+                            } else {
+                                self.lastUDPLatencyMS.removeValue(forKey: ep.id)
+                                if var existing = self.measurements[ep.id] {
+                                    existing.udpHandshakeMS = nil
+                                    self.measurements[ep.id] = existing
+                                }
+                            }
+                        }
+                    }
+                    try await EndpointProbe.measureLatency(nodes: allNodes, account: account, settings: configuration,
                         started: { wave in await self.showLatencyWave(wave) },
                         measured: { endpoint, delay, location in try await self.recordLatency(endpoint: endpoint, delay: delay, location: location, cache: cached) })
                 }
@@ -466,18 +494,22 @@ extension VPNModel {
         try recordLatencies([(endpoint, delay, location)], cache: cache)
     }
 
-    func recordLatencies(_ entries: [(WARPEndpoint, Int, ConnectionLocation?)], cache: NodeCache) throws {
+    func recordLatencies(_ entries: [(WARPEndpoint, Int, ConnectionLocation?)], cache: NodeCache, isUDPProbe: Bool = false) throws {
         try Task.checkCancellation()
         guard !entries.isEmpty else { return }
         for (endpoint, delay, location) in entries {
             testingNodeIDs.remove(endpoint.id)
             if let location { nodeLocations[endpoint.id] = location }
             let existing = measurements[endpoint.id]
+            let fallbackTunnel = existing?.tunnelLatencyMS ?? results[endpoint.id]?.median.map(Int.init)
+            let fallbackUDP = existing != nil ? existing?.udpHandshakeMS : results[endpoint.id]?.udpHandshakeMS
             measurements[endpoint.id] = NodeMeasurement(
                 latencyMS: delay,
                 exitCountry: location?.country ?? existing?.exitCountry,
                 exitColo: location?.colo ?? existing?.exitColo,
-                exitIP: location?.ip ?? existing?.exitIP
+                exitIP: location?.ip ?? existing?.exitIP,
+                udpHandshakeMS: isUDPProbe ? (delay > 0 ? delay : nil) : fallbackUDP,
+                tunnelLatencyMS: isUDPProbe ? fallbackTunnel : (delay > 0 ? delay : nil)
             )
             Diagnostics.record("cached latency \(endpoint.id) value=\(delay)", process: "app")
         }
@@ -1372,6 +1404,19 @@ extension VPNModel {
         results = Dictionary(cache.results.map { ($0.endpoint.id, $0) }, uniquingKeysWith: { _, new in new })
         endpoints = cache.results.map(\.endpoint)
         measurements = NodeMeasurementStore().load(for: cache)
+        let cacheAge = Date().timeIntervalSince(cache.createdAt)
+        if cacheAge >= 0 && cacheAge <= ConnectedLatencyNoticePolicy.udpBaselineMaxAgeSeconds {
+            udpBaselinesInvalidatedByHandover = false
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let seededAt = max(0, nowUptime - cacheAge)
+            for res in cache.results {
+                if lastUDPLatencyMS[res.endpoint.id] == nil,
+                   let udpMS = measurements[res.endpoint.id]?.udpHandshakeMS ?? res.udpHandshakeMS,
+                   udpMS > 0 {
+                    lastUDPLatencyMS[res.endpoint.id] = UDPLatencySample(rttMS: udpMS, recordedAt: seededAt)
+                }
+            }
+        }
         let stored = AppGroupPreferences.shared.string(forKey: choiceKey)
         automaticSelection = stored == nil || stored == "auto"
         if !active {

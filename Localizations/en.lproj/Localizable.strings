@@ -972,6 +972,7 @@
 "当前节点连接稳定，保持不变（握手 %1$@ ms）" = "Current node is stable; keeping it (Handshake %1$@ ms)";
 "当前节点连接稳定，保持不变（隧道 %1$@ ms）" = "Current node is stable; keeping it (Tunnel %1$@ ms)";
 "隧道" = "Tunnel";
+"节点域名 DNS 解析失败，请刷新订阅或更换节点" = "Node domain DNS resolution failed. Refresh your subscription or switch nodes.";
 "当前节点延迟 %1$@ ms" = "Current node latency %1$@ ms";
 "恢复默认顺序" = "Restore Default Order";
 "所有规则均在有效期内" = "All rules are up to date";

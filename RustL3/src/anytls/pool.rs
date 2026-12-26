@@ -358,7 +358,7 @@ impl AnyTlsSessionPool {
 
         let mut init_bytes = build_auth_header(&self.config.password, 30);
         AnyTlsFrame::Settings(
-            "v=2\nclient=DSVPN/8.7.0\npadding-md5=75cff2ad89aadf5e257059ee571ebe11".to_string(),
+            "v=2\nclient=DSVPN/8.7.3\npadding-md5=75cff2ad89aadf5e257059ee571ebe11".to_string(),
         )
         .encode(&mut init_bytes)?;
         let auth_res: Result<(), String> = tokio::select! {
@@ -1118,6 +1118,7 @@ async fn connect_bound_tcp_host_zero_loop(
 
     // IP drift self-healing or missing `resolved_ips`: resolve via direct physical UDP DNS.
     // Anti-loop gate: in both global and split modes, NEVER send unbound (if_index == 0) UDP/53 probes into utun.
+    let mut dns_resolve_failed = false;
     if server.trim().parse::<IpAddr>().is_err() && !is_local_if_err {
         let dns_if = if if_index > 0 {
             Some(if_index)
@@ -1125,16 +1126,25 @@ async fn connect_bound_tcp_host_zero_loop(
             crate::v4_engine::detect_live_physical_if_index(0)
         };
         if let Some(bound_dns_if) = dns_if {
-            if let Ok(fresh_ips) = resolve_host_via_bound_udp_dns(server, bound_dns_if).await {
-                let unseen: Vec<IpAddr> = fresh_ips
-                    .iter()
-                    .copied()
-                    .filter(|ip| !candidates.contains(ip))
-                    .collect();
-                if !unseen.is_empty() {
-                    match race_tcp_candidates(&unseen, port, bound_dns_if, is_global_mode).await {
-                        Ok(stream) => return Ok((stream, Some(fresh_ips), bound_dns_if)),
-                        Err(e) => last_err = Some(e),
+            match resolve_host_via_bound_udp_dns(server, bound_dns_if).await {
+                Ok(fresh_ips) => {
+                    let unseen: Vec<IpAddr> = fresh_ips
+                        .iter()
+                        .copied()
+                        .filter(|ip| !candidates.contains(ip))
+                        .collect();
+                    if !unseen.is_empty() {
+                        match race_tcp_candidates(&unseen, port, bound_dns_if, is_global_mode).await {
+                            Ok(stream) => return Ok((stream, Some(fresh_ips), bound_dns_if)),
+                            Err(e) => last_err = Some(e),
+                        }
+                    } else if candidates.is_empty() {
+                        dns_resolve_failed = true;
+                    }
+                }
+                Err(_) => {
+                    if candidates.is_empty() {
+                        dns_resolve_failed = true;
                     }
                 }
             }
@@ -1179,7 +1189,11 @@ async fn connect_bound_tcp_host_zero_loop(
     Err(last_err.unwrap_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "anytls no reachable address",
+            if dns_resolve_failed {
+                "anytls dns resolve failed (no reachable address)"
+            } else {
+                "anytls no reachable address"
+            },
         )
     }))
 }
@@ -1190,6 +1204,28 @@ fn random_dns_txid() -> u16 {
     let h = RandomState::new().build_hasher().finish();
     let id = (h ^ (h >> 16) ^ (h >> 32)) as u16;
     if id == 0 { 1 } else { id }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsResponseAction {
+    Ignore,
+    FailedRcode,
+    Accept,
+}
+
+fn classify_dns_response_header(resp: &[u8], expected_txid: u16, expected_q: &[u8]) -> DnsResponseAction {
+    if resp.len() < 12 + expected_q.len()
+        || u16::from_be_bytes([resp[0], resp[1]]) != expected_txid
+        || (resp[2] & 0x80) == 0
+        || u16::from_be_bytes([resp[4], resp[5]]) != 1
+        || !resp[12..12 + expected_q.len()].eq_ignore_ascii_case(expected_q)
+    {
+        return DnsResponseAction::Ignore;
+    }
+    if (resp[3] & 0x0F) != 0 {
+        return DnsResponseAction::FailedRcode;
+    }
+    DnsResponseAction::Accept
 }
 
 /// Resolves IPv4 A (and IPv6 AAAA fallback) records over physical-interface-bound UDP DNS (zero utun loop).
@@ -1227,18 +1263,17 @@ async fn query_single_bound_udp_dns(
         else {
             return None;
         };
-        if from != srv
-            || n < 12 + expected_q.len()
-            || u16::from_be_bytes([resp[0], resp[1]]) != txid
-            || (resp[2] & 0x80) == 0
-            || (resp[3] & 0x0F) != 0
-            || u16::from_be_bytes([resp[4], resp[5]]) != 1
-            || !resp[12..12 + expected_q.len()].eq_ignore_ascii_case(expected_q)
-        {
+        if from != srv {
             continue;
         }
-        let ips = parse_dns_ip_answers(&resp[..n]);
-        return if ips.is_empty() { None } else { Some(ips) };
+        match classify_dns_response_header(&resp[..n], txid, expected_q) {
+            DnsResponseAction::Ignore => continue,
+            DnsResponseAction::FailedRcode => return None,
+            DnsResponseAction::Accept => {
+                let ips = parse_dns_ip_answers(&resp[..n]);
+                return if ips.is_empty() { None } else { Some(ips) };
+            }
+        }
     }
 }
 
@@ -1491,5 +1526,40 @@ mod tests {
         ]);
         let ips = parse_dns_ip_answers(&resp);
         assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
+    }
+
+    #[test]
+    fn dns_response_header_fast_fails_on_nxdomain_and_ignores_spoofed_txid() {
+        let q = build_dns_a_query("dead.example.com", 0x1234).expect("query");
+        let expected_q = &q[12..];
+
+        let mut nxdomain = q.clone();
+        nxdomain[2] = 0x81;
+        nxdomain[3] = 0x83;
+        assert_eq!(
+            classify_dns_response_header(&nxdomain, 0x1234, expected_q),
+            DnsResponseAction::FailedRcode
+        );
+
+        let mut servfail = nxdomain.clone();
+        servfail[3] = 0x82;
+        assert_eq!(
+            classify_dns_response_header(&servfail, 0x1234, expected_q),
+            DnsResponseAction::FailedRcode
+        );
+
+        let mut wrong_txid = nxdomain.clone();
+        wrong_txid[0] = 0x99;
+        assert_eq!(
+            classify_dns_response_header(&wrong_txid, 0x1234, expected_q),
+            DnsResponseAction::Ignore
+        );
+
+        let mut ok_resp = nxdomain.clone();
+        ok_resp[3] = 0x80;
+        assert_eq!(
+            classify_dns_response_header(&ok_resp, 0x1234, expected_q),
+            DnsResponseAction::Accept
+        );
     }
 }

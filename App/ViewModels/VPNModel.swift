@@ -174,6 +174,7 @@ final class VPNModel {
     }
     /// Pure UDP handshake RTTs (ms) recorded by FastHandshakeScreener, isolated from HTTPS `connectionLatency`.
     var lastUDPLatencyMS: [String: UDPLatencySample] = [:]
+    var udpBaselinesInvalidatedByHandover = false
     var isPhysicalNetworkSatisfied = true
     @ObservationIgnored var connectionTaskToken = UUID()
     @ObservationIgnored var silentVerifyTask: Task<Void, Never>?
@@ -1066,11 +1067,15 @@ final class VPNModel {
                 self.isPhysicalNetworkSatisfied = satisfied
                 self.networkTypeLabel = label
                 if let physIface {
-                    if let prev = self.currentPhysicalInterface, prev != physIface { self.lastUDPLatencyMS.removeAll() }
+                    if let prev = self.currentPhysicalInterface, prev != physIface {
+                        self.lastUDPLatencyMS.removeAll()
+                        self.udpBaselinesInvalidatedByHandover = true
+                    }
                     self.currentPhysicalInterface = physIface
                 } else if !satisfied {
                     self.currentPhysicalInterface = nil
                     self.lastUDPLatencyMS.removeAll()
+                    self.udpBaselinesInvalidatedByHandover = true
                 }
                 if !interfaceKey.isEmpty { self.watchdog.handlePathUpdate(interfaceKey: interfaceKey) }
                 if satisfied && self.foreground && self.offlineSettingsRoot == nil {

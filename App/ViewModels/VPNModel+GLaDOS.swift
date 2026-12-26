@@ -284,7 +284,24 @@ extension VPNModel {
             }
             do {
                 let env = try TunnelControlChannel.shared.send(.switchAnyTLS(nodeID: node.id))
-                if let ack = await TunnelControlChannel.shared.waitForAck(seq: env.seq, timeout: 2.5), ack.success {
+                let ack = await TunnelControlChannel.shared.waitForAck(seq: env.seq, timeout: 2.5)
+                if let ack, !ack.success, ack.error == "dns_unresolved" {
+                    try Task.checkCancellation()
+                    guard self.switchingTaskToken == switchToken else { return }
+                    Diagnostics.record("app AnyTLS in-tunnel hot-switch rejected seq=\(env.seq) node=\(node.tag) reason=dns_unresolved", process: "app")
+                    self.nodeSwitchError = "节点域名 DNS 解析失败，请刷新订阅或更换节点"
+                    if self.systemConnected && !self.stoppingConnection && !self.userInitiatedDisconnect {
+                        if let restored = try? await self.verifyCurrentTunnel(minimumTimeout: 6, allowFallback: false) {
+                            if self.switchingTaskToken == switchToken {
+                                self.markConnected(restored)
+                            }
+                        } else if self.switchingTaskToken == switchToken {
+                            self.verifyRestoredTunnel()
+                        }
+                    }
+                    return
+                }
+                if let ack, ack.success {
                     try Task.checkCancellation()
                     guard self.switchingTaskToken == switchToken else { return }
                     if let updated = try? ActiveTunnelStore().load() {

@@ -20,6 +20,7 @@ struct ProbeResult: Codable, Equatable, Sendable {
     var exitCountry: String? = nil
     var exitColo: String? = nil
     var exitIP: String? = nil
+    var udpHandshakeMS: Int? = nil
     static let minimumMbps = 3.0
     var speedMbps: Double? {
         guard let values = downloadMbps, !values.isEmpty else { return nil }

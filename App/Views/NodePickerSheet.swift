@@ -489,46 +489,60 @@ struct NodePickerSheet: View {
         let busy = model.testingNodeIDs.contains(endpoint.id)
         if busy {
             ProgressView().controlSize(.small).tint(DSTheme.sapphire)
-        } else if let dual = model.activeDualLatency(for: endpoint) {
-            let color = DSTheme.latencyColor(dual.primaryMS)
-            let label = dual.primaryMS.map { $0 > 0 ? "\($0) ms" : "—" } ?? "—"
-            VStack(alignment: .trailing, spacing: 3) {
-                Text(label)
-                    .font(.caption.weight(.semibold).monospacedDigit())
+        } else {
+            let dual = model.dualLatency(for: endpoint)
+            if dual.isTimedOut {
+                let color = DSTheme.latencyColor(-1)
+                Text(t("超时"))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(color)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(
-                        Capsule()
-                            .fill(color.opacity(isDark ? 0.20 : 0.12))
-                    )
+                    .background(Capsule().fill(color.opacity(isDark ? 0.20 : 0.12)))
                     .accessibilityIdentifier("endpointLatency\(index)")
-                if let tunnelMS = dual.secondaryTunnelMS {
+            } else if let udpMS = dual.udpMS, let tunnelMS = dual.tunnelMS {
+                let color = DSTheme.latencyColor(udpMS)
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text("\(udpMS) ms")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(color)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(color.opacity(isDark ? 0.20 : 0.12)))
+                        .accessibilityIdentifier("endpointLatency\(index)")
                     Text("\(t("隧道")) \(tunnelMS) ms")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                } else if dual.primaryIsTunnelOnly {
-                    Text(t("隧道"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
+            } else if let tunnelMS = dual.tunnelMS {
+                let color = DSTheme.latencyColor(tunnelMS)
+                Text("\(t("隧道")) \(tunnelMS) ms")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(color.opacity(isDark ? 0.20 : 0.12)))
+                    .accessibilityIdentifier("endpointLatency\(index)")
+            } else if let udpMS = dual.udpMS {
+                let color = DSTheme.latencyColor(udpMS)
+                Text("\(udpMS) ms")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(color.opacity(isDark ? 0.20 : 0.12)))
+                    .accessibilityIdentifier("endpointLatency\(index)")
+            } else {
+                let color = DSTheme.latencyColor(nil)
+                Text("—")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(color.opacity(isDark ? 0.20 : 0.12)))
+                    .accessibilityIdentifier("endpointLatency\(index)")
             }
-        } else {
-            let latency = model.latency(for: endpoint)
-            let color = DSTheme.latencyColor(latency)
-            let label = latency.map { $0 < 0 ? t("超时") : ($0 > 0 ? "\($0) ms" : "—") } ?? "—"
-            Text(label)
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(color)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    Capsule()
-                        .fill(color.opacity(isDark ? 0.20 : 0.12))
-                )
-                .accessibilityIdentifier("endpointLatency\(index)")
         }
     }
 

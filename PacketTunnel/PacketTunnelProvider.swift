@@ -584,7 +584,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 completionHandler(WARPError.message("隧道已停止。"))
                 return
             }
-            TunnelNetworkSettings.resolveServerIPsAsync(gladosNode.server, timeout: 2.5, callbackQueue: self.queue) { [weak self] resolvedIPs in
+            TunnelNetworkSettings.resolveServerIPsAsync(gladosNode.server, timeout: 2.5, callbackQueue: self.queue) { [weak self] initialResolvedIPs in
             guard let self else {
                 completionHandler(WARPError.message("隧道已释放。"))
                 return
@@ -593,6 +593,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 completionHandler(WARPError.message("隧道已停止。"))
                 return
             }
+            let trimmedHost = gladosNode.server.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isLiteralIP = IPAddressFamily.ipv4.contains(trimmedHost) || IPAddressFamily.ipv6.contains(trimmedHost)
+            let continueStart: ([String]) -> Void = { [weak self] resolvedIPs in
+                guard let self else {
+                    completionHandler(WARPError.message("隧道已释放。"))
+                    return
+                }
+                guard self.lifecycleGeneration == startGen else {
+                    completionHandler(WARPError.message("隧道已停止。"))
+                    return
+                }
+                guard isLiteralIP || !resolvedIPs.isEmpty else {
+                    self.recordRapidStartFailure()
+                    self.cleanup()
+                    Diagnostics.record("start glados aborted reason=dns_empty node=\(gladosNode.tag) host=\(trimmedHost)", process: "tunnel")
+                    completionHandler(WARPError.message("节点域名 DNS 解析失败，请刷新订阅或更换节点"))
+                    return
+                }
             do {
                 let routePlan = try autoreleasepool {
                     try TunnelNetworkSettings.makeAnyTLSNativeL3Plan(
@@ -634,6 +652,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 self.cleanup()
                 Diagnostics.record("start glados failed: \(error.localizedDescription)", process: "tunnel")
                 completionHandler(error)
+            }
+            }
+            if isLiteralIP || !initialResolvedIPs.isEmpty {
+                continueStart(initialResolvedIPs)
+            } else {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let directIP = PhysicalDirectProbeHelper.resolveHostDirect(host: trimmedHost, bindInterface: nil, timeoutSeconds: 1.5)
+                    guard let self else {
+                        completionHandler(WARPError.message("隧道已释放。"))
+                        return
+                    }
+                    self.queue.async {
+                        continueStart(directIP.map { [$0] } ?? [])
+                    }
+                }
             }
         }
         }

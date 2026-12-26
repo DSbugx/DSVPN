@@ -5,6 +5,8 @@ struct NodeMeasurement: Codable, Equatable, Sendable {
     var exitCountry: String? = nil
     var exitColo: String? = nil
     var exitIP: String? = nil
+    var udpHandshakeMS: Int? = nil
+    var tunnelLatencyMS: Int? = nil
 }
 
 struct NodeMeasurementStore {
