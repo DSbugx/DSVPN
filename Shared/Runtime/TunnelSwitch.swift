@@ -1404,6 +1404,44 @@ enum ConnectedLatencyNoticePolicy {
         if let baseline = baselineMS, baseline > 0 { return baseline }
         return nil
     }
+
+    enum KeepNoticeStyle: Equatable, Sendable {
+        case lowestDual(udpMS: Int, tunnelMS: Int)
+        case lowestUDPOnly(udpMS: Int)
+        case lowestTunnelOnly(tunnelMS: Int)
+        case stableDual(udpMS: Int, tunnelMS: Int)
+        case stableUDPOnly(udpMS: Int)
+        case stableTunnelOnly(tunnelMS: Int)
+        case genericLowest
+    }
+
+    static func resolvedKeepNoticeStyle(
+        verifiedCurrentMS: Int?,
+        udpBaselineMS: Int?,
+        bestCandidateUDPMS: Int?
+    ) -> KeepNoticeStyle {
+        let tunnel = verifiedCurrentMS.flatMap { $0 > 0 ? $0 : nil }
+        let udp = udpBaselineMS.flatMap { $0 > 0 ? $0 : nil }
+        let candidate = bestCandidateUDPMS.flatMap { $0 > 0 ? $0 : nil }
+        if let udp {
+            let isStrictlyLowest = candidate.map { udp <= $0 } ?? true
+            if let tunnel {
+                return isStrictlyLowest
+                    ? .lowestDual(udpMS: udp, tunnelMS: tunnel)
+                    : .stableDual(udpMS: udp, tunnelMS: tunnel)
+            }
+            return isStrictlyLowest
+                ? .lowestUDPOnly(udpMS: udp)
+                : .stableUDPOnly(udpMS: udp)
+        }
+        if let tunnel {
+            let isStrictlyLowest = candidate.map { tunnel <= $0 } ?? true
+            return isStrictlyLowest
+                ? .lowestTunnelOnly(tunnelMS: tunnel)
+                : .stableTunnelOnly(tunnelMS: tunnel)
+        }
+        return .genericLowest
+    }
 }
 
 /// Resolves domain hosts directly over a bound physical interface (bypassing utun FakeIP DNS)

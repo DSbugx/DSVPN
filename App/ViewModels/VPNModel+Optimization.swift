@@ -16,6 +16,34 @@ extension VPNModel {
         return measurements[endpoint.id]?.latencyMS ?? results[endpoint.id]?.median.map(Int.init)
     }
 
+    func freshUDPBaselineMS(for endpoint: WARPEndpoint) -> Int? {
+        guard let sample = lastUDPLatencyMS[endpoint.id] else { return nil }
+        return ConnectedLatencyNoticePolicy.freshUDPBaselineMS(
+            sampleMS: sample.rttMS,
+            recordedAt: sample.recordedAt,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    /// Dual-latency view model for the currently active WARP node (Scheme A):
+    /// displays same-metric UDP handshake RTT as the primary pill and live in-tunnel HTTPS RTT underneath,
+    /// gracefully falling back to tunnel-only when no fresh UDP baseline exists.
+    func activeDualLatency(for endpoint: WARPEndpoint) -> (primaryMS: Int?, secondaryTunnelMS: Int?, primaryIsTunnelOnly: Bool)? {
+        guard connected, !isRunningGLaDOS, endpoint == displaySelected else { return nil }
+        let tunnelMS = connectionLatency.flatMap { $0 > 0 ? $0 : nil }
+        let udpMS = freshUDPBaselineMS(for: endpoint)
+        if let udpMS, let tunnelMS {
+            return (primaryMS: udpMS, secondaryTunnelMS: tunnelMS, primaryIsTunnelOnly: false)
+        }
+        if let tunnelMS {
+            return (primaryMS: tunnelMS, secondaryTunnelMS: nil, primaryIsTunnelOnly: true)
+        }
+        if let udpMS {
+            return (primaryMS: udpMS, secondaryTunnelMS: nil, primaryIsTunnelOnly: false)
+        }
+        return nil
+    }
+
     func syncConnectionLatency() {
         guard !isRunningGLaDOS, let cache, let connectionLatency, cache.results.contains(where: { $0.endpoint == selected }) else { return }
         let existing = measurements[selected.id]
@@ -248,8 +276,12 @@ extension VPNModel {
                     )
                     udpMatchesByID = Dictionary(matches.map { ($0.endpoint.id, $0) }, uniquingKeysWith: { _, latest in latest })
                     let udpNow = ProcessInfo.processInfo.systemUptime
-                    for match in matches where !match.retried && match.rttMS > 0 {
-                        self.lastUDPLatencyMS[match.endpoint.id] = (rttMS: match.rttMS, recordedAt: udpNow)
+                    for ep in allNodes {
+                        if let match = udpMatchesByID[ep.id], !match.retried, match.rttMS > 0 {
+                            self.lastUDPLatencyMS[ep.id] = UDPLatencySample(rttMS: match.rttMS, recordedAt: udpNow)
+                        } else {
+                            self.lastUDPLatencyMS.removeValue(forKey: ep.id)
+                        }
                     }
                     let batch: [(WARPEndpoint, Int, ConnectionLocation?)] = allNodes.map { ep in
                         (ep, udpMatchesByID[ep.id]?.rttMS ?? -1, nil)
@@ -269,6 +301,7 @@ extension VPNModel {
                 var didSwitch = false
                 var didAttemptSwitchFallback = false
                 var keptBaselineUDP: Int?
+                var bestCandidateUDPMS: Int?
                 if switchIfLower {
                     // Prefer same-metric pure UDP baselines (live match or prior FastHandshakeScreener sample)
                     // over HTTPS `connectionLatency` so the 70–110ms HTTPS-vs-UDP overhead never causes A<->B ping-pong.
@@ -360,7 +393,14 @@ extension VPNModel {
                             self.message = "测速已完成（VPN 保持原节点连接）"
                         }
                     } else {
-                        keptBaselineUDP = baselineUDP
+                        keptBaselineUDP = (baselineInfo?.kind == .sameMetricUDP) ? baselineUDP : nil
+                        bestCandidateUDPMS = cached.results.compactMap { res -> Int? in
+                            guard res.endpoint != original.endpoint,
+                                  let match = udpMatchesByID[res.endpoint.id],
+                                  !match.retried,
+                                  match.rttMS > 0 else { return nil }
+                            return match.rttMS
+                        }.min()
                     }
                 }
                 if !didSwitch, !didAttemptSwitchFallback, !Task.isCancelled, runtimeState?.sessionID == liveSession, systemConnected, !stoppingConnection {
@@ -371,12 +411,28 @@ extension VPNModel {
                         self.syncConnectionLatency()
                     }
                     if switchIfLower {
-                        let liveDelay = ConnectedLatencyNoticePolicy.resolvedKeepNoticeDelay(
+                        let style = ConnectedLatencyNoticePolicy.resolvedKeepNoticeStyle(
                             verifiedCurrentMS: self.connectionLatency,
-                            baselineMS: keptBaselineUDP
+                            udpBaselineMS: keptBaselineUDP,
+                            bestCandidateUDPMS: bestCandidateUDPMS
                         )
-                        let notice: LocalizedText = liveDelay.map { "当前节点已是最低延迟，保持不变（\($0) ms）" }
-                            ?? "当前节点已是最低延迟，保持不变"
+                        let notice: LocalizedText
+                        switch style {
+                        case .lowestDual(let udp, let tunnel):
+                            notice = "当前节点已是最低延迟，保持不变（握手 \(udp) ms · 隧道 \(tunnel) ms）"
+                        case .lowestUDPOnly(let udp):
+                            notice = "当前节点已是最低延迟，保持不变（握手 \(udp) ms）"
+                        case .lowestTunnelOnly(let tunnel):
+                            notice = "当前节点已是最低延迟，保持不变（\(tunnel) ms）"
+                        case .stableDual(let udp, let tunnel):
+                            notice = "当前节点连接稳定，保持不变（握手 \(udp) ms · 隧道 \(tunnel) ms）"
+                        case .stableUDPOnly(let udp):
+                            notice = "当前节点连接稳定，保持不变（握手 \(udp) ms）"
+                        case .stableTunnelOnly(let tunnel):
+                            notice = "当前节点连接稳定，保持不变（隧道 \(tunnel) ms）"
+                        case .genericLowest:
+                            notice = "当前节点已是最低延迟，保持不变"
+                        }
                         self.nodeRefreshNotice = notice
                         self.message = notice
                     }

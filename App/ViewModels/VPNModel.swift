@@ -168,8 +168,12 @@ final class VPNModel {
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var hasReceivedInitialPathUpdate = false
     @ObservationIgnored var currentPhysicalInterface: String?
+    struct UDPLatencySample: Equatable, Sendable {
+        let rttMS: Int
+        let recordedAt: TimeInterval
+    }
     /// Pure UDP handshake RTTs (ms) recorded by FastHandshakeScreener, isolated from HTTPS `connectionLatency`.
-    @ObservationIgnored var lastUDPLatencyMS: [String: (rttMS: Int, recordedAt: TimeInterval)] = [:]
+    var lastUDPLatencyMS: [String: UDPLatencySample] = [:]
     var isPhysicalNetworkSatisfied = true
     @ObservationIgnored var connectionTaskToken = UUID()
     @ObservationIgnored var silentVerifyTask: Task<Void, Never>?
@@ -1066,6 +1070,7 @@ final class VPNModel {
                     self.currentPhysicalInterface = physIface
                 } else if !satisfied {
                     self.currentPhysicalInterface = nil
+                    self.lastUDPLatencyMS.removeAll()
                 }
                 if !interfaceKey.isEmpty { self.watchdog.handlePathUpdate(interfaceKey: interfaceKey) }
                 if satisfied && self.foreground && self.offlineSettingsRoot == nil {

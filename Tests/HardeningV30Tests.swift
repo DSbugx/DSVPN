@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "8.6.8")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "8.7.0")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -915,6 +915,51 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertFalse(ConnectedLatencyNoticePolicy.shouldOpportunisticallySwitch(
             candidateDelayMS: 50, baselineDelayMS: -1, candidateIsDetour: false, currentIsNearby: false
         ))
+    }
+
+    func testConnectedLatencyNoticePolicyKeepNoticeStyleDualAndFallback() {
+        XCTAssertEqual(
+            ConnectedLatencyNoticePolicy.resolvedKeepNoticeStyle(
+                verifiedCurrentMS: 203, udpBaselineMS: 69, bestCandidateUDPMS: 147
+            ),
+            .lowestDual(udpMS: 69, tunnelMS: 203)
+        )
+        XCTAssertEqual(
+            ConnectedLatencyNoticePolicy.resolvedKeepNoticeStyle(
+                verifiedCurrentMS: 203, udpBaselineMS: 140, bestCandidateUDPMS: 130
+            ),
+            .stableDual(udpMS: 140, tunnelMS: 203)
+        )
+        XCTAssertEqual(
+            ConnectedLatencyNoticePolicy.resolvedKeepNoticeStyle(
+                verifiedCurrentMS: nil, udpBaselineMS: 69, bestCandidateUDPMS: 147
+            ),
+            .lowestUDPOnly(udpMS: 69)
+        )
+        XCTAssertEqual(
+            ConnectedLatencyNoticePolicy.resolvedKeepNoticeStyle(
+                verifiedCurrentMS: 0, udpBaselineMS: 140, bestCandidateUDPMS: 130
+            ),
+            .stableUDPOnly(udpMS: 140)
+        )
+        XCTAssertEqual(
+            ConnectedLatencyNoticePolicy.resolvedKeepNoticeStyle(
+                verifiedCurrentMS: 203, udpBaselineMS: nil, bestCandidateUDPMS: 147
+            ),
+            .stableTunnelOnly(tunnelMS: 203)
+        )
+        XCTAssertEqual(
+            ConnectedLatencyNoticePolicy.resolvedKeepNoticeStyle(
+                verifiedCurrentMS: 95, udpBaselineMS: nil, bestCandidateUDPMS: 147
+            ),
+            .lowestTunnelOnly(tunnelMS: 95)
+        )
+        XCTAssertEqual(
+            ConnectedLatencyNoticePolicy.resolvedKeepNoticeStyle(
+                verifiedCurrentMS: nil, udpBaselineMS: nil, bestCandidateUDPMS: 147
+            ),
+            .genericLowest
+        )
     }
 
     func testPhysicalDirectProbeHelperDNSAndFakeIPFiltering() {

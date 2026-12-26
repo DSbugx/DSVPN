@@ -966,6 +966,12 @@
 "当前分组最快 %1$@ ms" = "Group fastest %1$@ ms";
 "当前节点已是最低延迟，保持不变" = "Current node already has the lowest latency";
 "当前节点已是最低延迟，保持不变（%1$@ ms）" = "Current node already has the lowest latency (%1$@ ms)";
+"当前节点已是最低延迟，保持不变（握手 %1$@ ms · 隧道 %2$@ ms）" = "Current node already has the lowest latency (Handshake %1$@ ms · Tunnel %2$@ ms)";
+"当前节点已是最低延迟，保持不变（握手 %1$@ ms）" = "Current node already has the lowest latency (Handshake %1$@ ms)";
+"当前节点连接稳定，保持不变（握手 %1$@ ms · 隧道 %2$@ ms）" = "Current node is stable; keeping it (Handshake %1$@ ms · Tunnel %2$@ ms)";
+"当前节点连接稳定，保持不变（握手 %1$@ ms）" = "Current node is stable; keeping it (Handshake %1$@ ms)";
+"当前节点连接稳定，保持不变（隧道 %1$@ ms）" = "Current node is stable; keeping it (Tunnel %1$@ ms)";
+"隧道" = "Tunnel";
 "当前节点延迟 %1$@ ms" = "Current node latency %1$@ ms";
 "恢复默认顺序" = "Restore Default Order";
 "所有规则均在有效期内" = "All rules are up to date";

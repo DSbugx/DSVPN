@@ -487,10 +487,36 @@ struct NodePickerSheet: View {
     @ViewBuilder
     private func latencyPill(for endpoint: WARPEndpoint, index: Int) -> some View {
         let busy = model.testingNodeIDs.contains(endpoint.id)
-        let latency = model.latency(for: endpoint)
         if busy {
             ProgressView().controlSize(.small).tint(DSTheme.sapphire)
+        } else if let dual = model.activeDualLatency(for: endpoint) {
+            let color = DSTheme.latencyColor(dual.primaryMS)
+            let label = dual.primaryMS.map { $0 > 0 ? "\($0) ms" : "—" } ?? "—"
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(label)
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule()
+                            .fill(color.opacity(isDark ? 0.20 : 0.12))
+                    )
+                    .accessibilityIdentifier("endpointLatency\(index)")
+                if let tunnelMS = dual.secondaryTunnelMS {
+                    Text("\(t("隧道")) \(tunnelMS) ms")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if dual.primaryIsTunnelOnly {
+                    Text(t("隧道"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
         } else {
+            let latency = model.latency(for: endpoint)
             let color = DSTheme.latencyColor(latency)
             let label = latency.map { $0 < 0 ? t("超时") : ($0 > 0 ? "\($0) ms" : "—") } ?? "—"
             Text(label)
