@@ -445,15 +445,11 @@ struct NodePickerSheet: View {
                     }
 
                     HStack(spacing: 6) {
-                        if let ip = knownLocation?.ip, !ip.isEmpty {
-                            Text(verbatim: ip)
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text(t("待检测"))
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
+                        Text(verbatim: endpoint.address)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .minimumScaleFactor(0.8)
+                            .truncationMode(.middle)
 
                         if let mbps = probeSpeed, mbps.isFinite {
                             Text("·")
