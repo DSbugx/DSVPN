@@ -79,6 +79,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private var watchdogStallSinceUptime: TimeInterval?
     private var watchdogLastTxActivityUptime: TimeInterval = 0
     private var watchdogPostWakeGraceUptime: TimeInterval?
+    private var watchdogHandoverQuietUptime: TimeInterval?
     /// Monotonic clock including iOS deep sleep (immune to NTP jumps and sleep pause).
     private static func monotonicBootSeconds() -> TimeInterval {
         let ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
@@ -686,6 +687,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogStallSinceUptime = nil
             watchdogLastTxActivityUptime = 0
             watchdogPostWakeGraceUptime = nil
+            watchdogHandoverQuietUptime = nil
             watchdogLastFailoverUptime = 0
             watchdogStage1RebuiltForStall = false
             watchdogStage1HistoryEndpointID = ""
@@ -790,27 +792,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                     self.nativeL3?.reconnectForWake(reason: reason, isExpensive: livePhys.isExpensive)
                                 }
                                 self.nativeL3?.configurePrivacy(preferences: self.preferences)
-                                self.watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
                                 self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
-                                if let h = self.nativeL3?.healthSnapshot() {
-                                    let now = ProcessInfo.processInfo.systemUptime
-                                    if self.watchdogStallSinceUptime == nil || h.proxyRxPackets > self.watchdogLastRxPackets || h.proxyRxBytes > self.watchdogLastRxBytes {
-                                        self.watchdogLastTxPackets = h.proxyTxPackets
-                                        self.watchdogLastRxPackets = h.proxyRxPackets
-                                        self.watchdogLastTxBytes = h.proxyTxBytes
-                                        self.watchdogLastRxBytes = h.proxyRxBytes
-                                        self.watchdogLastUdpIOErrors = h.udpIOErrors
-                                        self.watchdogLastWgHandshakeFailures = h.wgHandshakeFailures
-                                        self.watchdogLastProxyErrors = h.proxyErrors
-                                        self.watchdogStallSinceUptime = nil
-                                        self.watchdogLastTxActivityUptime = 0
-                                        self.watchdogStage1RebuiltForStall = false
-                                    } else if let existingStall = self.watchdogStallSinceUptime {
-                                        // Preserve ongoing stall across rapid NWPath handovers with a 2s post-switch grace window
-                                        // so the blackhole watchdog triggers instead of resetting forever.
-                                        self.watchdogStallSinceUptime = max(existingStall, now - 2.0)
-                                    }
-                                }
+                                self.resetWatchdogForNetworkHandover(clearFlappingHistory: true)
                             }
                             self.lastPathExpensive = curPhys.isExpensive
                             let desiredMTU = self.effectiveTunnelMTU(for: self.preferences, isCellular: curPhys.isExpensive)
@@ -1056,25 +1039,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                         self.nativeL3?.reconnectForWake(reason: reason, isExpensive: livePhys.isExpensive)
                                     }
                                     self.nativeL3?.configurePrivacy(preferences: self.preferences)
-                                    self.watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
                                     self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
-                                    if let h = self.nativeL3?.healthSnapshot() {
-                                        let now = ProcessInfo.processInfo.systemUptime
-                                        if self.watchdogStallSinceUptime == nil || h.proxyRxPackets > self.watchdogLastRxPackets || h.proxyRxBytes > self.watchdogLastRxBytes {
-                                            self.watchdogLastTxPackets = h.proxyTxPackets
-                                            self.watchdogLastRxPackets = h.proxyRxPackets
-                                            self.watchdogLastTxBytes = h.proxyTxBytes
-                                            self.watchdogLastRxBytes = h.proxyRxBytes
-                                            self.watchdogLastUdpIOErrors = h.udpIOErrors
-                                        self.watchdogLastWgHandshakeFailures = h.wgHandshakeFailures
-                                        self.watchdogLastProxyErrors = h.proxyErrors
-                                            self.watchdogStallSinceUptime = nil
-                                            self.watchdogLastTxActivityUptime = 0
-                                            self.watchdogStage1RebuiltForStall = false
-                                        } else if let existingStall = self.watchdogStallSinceUptime {
-                                            self.watchdogStallSinceUptime = max(existingStall, now - 2.0)
-                                        }
-                                    }
+                                    self.resetWatchdogForNetworkHandover(clearFlappingHistory: true)
                                 }
                                 self.lastPathExpensive = curPhys.isExpensive
                                 let desiredMTU = self.effectiveTunnelMTU(for: self.preferences, isCellular: curPhys.isExpensive)
@@ -1198,8 +1164,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             let tierChanged = self.lastPathExpensive != isExpensive
             let mtuChanged = self.appliedMTU != desiredMTU
             guard tierChanged || mtuChanged else { return }
-            self.watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
             self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
+            self.resetWatchdogForNetworkHandover(clearFlappingHistory: tierChanged)
 
             self.lastPathExpensive = isExpensive
             self.pathDebounceItem?.cancel()
@@ -1239,6 +1205,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
                 self.drainNextPendingWorkIfIdle()
             }
+        }
+    }
+
+    /// Resets transient watchdog stall state and (on cross-tier handover / offline recovery) clears prior
+    /// Stage-1 flapping history so local Wi-Fi <-> Cellular instability is never blamed on the remote endpoint.
+    private func resetWatchdogForNetworkHandover(clearFlappingHistory: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        watchdogHandoverQuietUptime = now
+        watchdogPostWakeGraceUptime = nil
+        watchdogStallSinceUptime = nil
+        watchdogLastTxActivityUptime = 0
+        watchdogStage1RebuiltForStall = false
+        if clearFlappingHistory {
+            watchdogStage1RebuildUptimes.removeAll(keepingCapacity: true)
+        }
+        if let h = nativeL3?.healthSnapshot() {
+            watchdogLastTxPackets = h.proxyTxPackets
+            watchdogLastRxPackets = h.proxyRxPackets
+            watchdogLastTxBytes = h.proxyTxBytes
+            watchdogLastRxBytes = h.proxyRxBytes
+            watchdogLastUdpIOErrors = h.udpIOErrors
+            watchdogLastWgHandshakeFailures = h.wgHandshakeFailures
+            watchdogLastProxyErrors = h.proxyErrors
         }
     }
 
@@ -2146,9 +2135,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogStallSinceUptime = nil
             watchdogLastTxActivityUptime = 0
             watchdogPostWakeGraceUptime = nil
+            watchdogHandoverQuietUptime = nil
             watchdogStage1RebuiltForStall = false
             watchdogConsecutiveZeroRxFailovers = 0
             watchdogLastZeroRxFailoverBootTime = 0
+            return
+        }
+        if WatchdogHandoverGracePolicy.isInQuietGrace(handoverUptime: watchdogHandoverQuietUptime, now: now) {
+            watchdogLastTxPackets = health.proxyTxPackets
+            watchdogLastRxPackets = health.proxyRxPackets
+            watchdogLastTxBytes = health.proxyTxBytes
+            watchdogLastRxBytes = health.proxyRxBytes
+            watchdogLastUdpIOErrors = health.udpIOErrors
+            watchdogLastWgHandshakeFailures = health.wgHandshakeFailures
+            watchdogLastProxyErrors = health.proxyErrors
+            watchdogStallSinceUptime = nil
+            watchdogLastTxActivityUptime = 0
+            watchdogStage1RebuiltForStall = false
             return
         }
         let prevUdpErrors = watchdogLastUdpIOErrors

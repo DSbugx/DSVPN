@@ -1173,6 +1173,18 @@ enum WatchdogFlappingPolicy {
     }
 }
 
+/// Enforces a brief quiet settle window after a cross-tier physical network handover (Wi-Fi <-> Cellular)
+/// or offline recovery so transient route/NAT/handshake settling does not trigger premature Stage-1 rebuilds
+/// or blame local interface instability on the remote VPN endpoint.
+enum WatchdogHandoverGracePolicy {
+    static let quietGraceSeconds: TimeInterval = 12.0
+
+    static func isInQuietGrace(handoverUptime: TimeInterval?, now: TimeInterval) -> Bool {
+        guard let ts = handoverUptime, ts.isFinite, now.isFinite, now >= ts else { return false }
+        return (now - ts) < quietGraceSeconds
+    }
+}
+
 enum StallIdleGapPolicy {
     static let maxIdleGapSeconds: TimeInterval = 30.0
     static let maxIdleGapMs: UInt64 = 30_000

@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "8.6.1")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "8.6.2")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -769,6 +769,15 @@ final class HardeningV30Tests: XCTestCase {
         WatchdogFlappingPolicy.prune(&chronic, now: 5000)
         XCTAssertTrue(chronic.isEmpty)
         XCTAssertFalse(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: chronic, now: 5000))
+    }
+
+    func testWatchdogHandoverGracePolicyQuietWindow() {
+        XCTAssertEqual(WatchdogHandoverGracePolicy.quietGraceSeconds, 12.0)
+        XCTAssertTrue(WatchdogHandoverGracePolicy.isInQuietGrace(handoverUptime: 1000.0, now: 1000.0))
+        XCTAssertTrue(WatchdogHandoverGracePolicy.isInQuietGrace(handoverUptime: 1000.0, now: 1008.0))
+        XCTAssertFalse(WatchdogHandoverGracePolicy.isInQuietGrace(handoverUptime: 1000.0, now: 1012.0))
+        XCTAssertFalse(WatchdogHandoverGracePolicy.isInQuietGrace(handoverUptime: nil, now: 1005.0))
+        XCTAssertFalse(WatchdogHandoverGracePolicy.isInQuietGrace(handoverUptime: 1000.0, now: .infinity))
     }
 
     func testStallIdleGapPolicyResetsStaleAnchorAfterQuietPeriod() {
