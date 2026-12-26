@@ -66,7 +66,7 @@ actor MihomoOptimizer: NodeOptimizing {
         await publish(.progress(initial.progress))
         for result in initial.completed { await publish(.sample(result)) }
         let measured = try await EndpointProbe.run(journal: journal, account: account, settings: config, bindInterface: bindInterface, isExpensiveNetwork: isExpensiveNetwork, progress: publish)
-        guard !measured.isEmpty, let previous, previous.schema == 5,
+        guard !userInitiated, !measured.isEmpty, let previous, previous.schema == 5,
               previous.isValid(for: account, now: Date(), family: config.addressFamily, settings: config) else { return measured }
         let state = await journal.snapshot()
         let screened = (state.didResetCursorForSupplement ?? false)
@@ -174,7 +174,7 @@ struct NodePreparation: Sendable {
             }
             throw WARPError.message("没有节点通过 WARP 出口验证，注册身份已保留。")
         }
-        let cache = try NodeCache(account: account, results: results, now: now(), family: family, settings: config, previous: previous)
+        let cache = try NodeCache(account: account, results: results, now: now(), family: family, settings: config, previous: force ? nil : previous)
         await progress(.progress(.init(stage: .saving, fraction: 0.98, title: "保存节点缓存", detail: "写入 \(cache.results.count) 个可用节点，缓存\(config.cacheDurationText)")))
         try Task.checkCancellation()
         try caches.save(cache)

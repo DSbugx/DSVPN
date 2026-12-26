@@ -276,6 +276,42 @@ final class NodeQualityTests: XCTestCase {
         XCTAssertEqual(Set(top6.map(\.endpoint.subnetDiversityKey)).count, 6)
     }
 
+    func testSelectDiverseTopNeverTradesFastNearbyNodesForHighLatencyOutliers() throws {
+        func makeNode(_ entry: String, _ ms: Int32, _ colo: String, _ exitIP: String) -> ProbeResult {
+            var r = ProbeResult(endpoint: WARPEndpoint(host: entry, port: 2408, kind: .wg),
+                samples: [ms, ms], testedAt: now, qualityVersion: 4)
+            r.exitColo = colo
+            r.exitIP = exitIP
+            return r
+        }
+        // Reproduces real-device screenshot: 6 fast SIN nodes across 2 /24 subnets + 4 slow AMS outliers across 4 /24 subnets.
+        let candidates = [
+            makeNode("8.35.211.213", 81, "SIN", "104.28.231.204"),
+            makeNode("8.35.211.171", 95, "SIN", "104.28.231.204"),
+            makeNode("8.35.211.15", 102, "SIN", "104.28.231.204"),
+            makeNode("8.35.211.172", 110, "SIN", "104.28.231.204"),
+            makeNode("8.39.125.249", 118, "SIN", "104.28.231.204"),
+            makeNode("8.39.125.29", 130, "SIN", "104.28.231.204"),
+            makeNode("188.114.96.109", 696, "AMS", "104.28.199.200"),
+            makeNode("188.114.97.89", 768, "AMS", "104.28.231.205"),
+            makeNode("188.114.98.133", 794, "AMS", "104.28.199.201"),
+            makeNode("188.114.99.192", 947, "AMS", "104.28.199.205"),
+        ]
+        // Even if user accidentally included AMS in preferredPoPs, 696-947ms outliers must never displace 81-130ms SIN nodes.
+        let top6 = ProbeResult.selectDiverseTop(candidates, limit: 6, preference: .asia, preferredPoPs: ["SIN", "AMS"])
+        XCTAssertEqual(top6.count, 6)
+        XCTAssertTrue(top6.allSatisfy { $0.normalizedColo == "SIN" })
+        XCTAssertLessThanOrEqual(top6.compactMap(\.median).max() ?? Int32.max, 130)
+
+        // Forced reselection (previous: nil) must refresh cache expiry to full cacheDays from `now`.
+        var settings = UserSettings()
+        settings.tunnelProtocol = .wg
+        settings.strength = .medium
+        settings.cacheDays = 7
+        let freshCache = try NodeCache(account: account(), results: top6, now: now, settings: settings, previous: nil)
+        XCTAssertEqual(freshCache.expiresAt.timeIntervalSince(now), Double(7 * UserSettings.secondsPerDay), accuracy: 1.0)
+    }
+
     func testPoPDiscoveryCandidatesCoverAllSubnetsWithoutDuplicates() {
         let ipv4 = EndpointCatalog.poPDiscoveryCandidates(kind: .awg, family: .ipv4)
         XCTAssertEqual(ipv4.count, EndpointCatalog.wireguardNetworks.count * 2)

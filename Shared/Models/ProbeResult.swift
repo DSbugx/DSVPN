@@ -305,6 +305,11 @@ struct ProbeResult: Codable, Equatable, Sendable {
     ///   4. Unique host backfill, then pure score backfill.
     /// - Single-city explicit preference is never diluted by the per-PoP cap; `nil` exit metadata skips exit caps.
     /// - Final winners are re-sorted by `isBetter` so slot #1 (WG01/AWG01) is always the globally best node.
+    /// Diversity latency guard: subnet/PoP diversity never leapfrogs high-latency outliers
+    /// (exceeding both `best + 120ms` and `best * 2.0`) ahead of fast same-subnet nodes.
+    static let diversityMaxLatencyOverheadMs: Int32 = 120
+    static let diversityMaxLatencyRatio: Double = 2.0
+
     static func selectDiverseTop(
         _ results: [ProbeResult],
         limit: Int,
@@ -338,7 +343,26 @@ struct ProbeResult: Codable, Equatable, Sendable {
             if let colo = item.normalizedColo { coloCounts[colo, default: 0] += 1 }
         }
 
-        func fillDiverse(from pool: [ProbeResult], maxPerColo: Int) {
+        func fillDiverse(from rawPool: [ProbeResult], maxPerColo: Int) {
+            guard !rawPool.isEmpty, chosen.count < limit else { return }
+            let bestMedian = rawPool.compactMap(\.median).min()
+            let ceiling: Int32? = bestMedian.map { best in
+                max(best &+ Self.diversityMaxLatencyOverheadMs, Int32(Double(best) * Self.diversityMaxLatencyRatio))
+            }
+            let buckets: [[ProbeResult]]
+            if let ceiling {
+                let fastPool = rawPool.filter { ($0.median ?? Int32.max) <= ceiling }
+                let slowPool = rawPool.filter { ($0.median ?? Int32.max) > ceiling }
+                buckets = [fastPool, slowPool].filter { !$0.isEmpty }
+            } else {
+                buckets = [rawPool]
+            }
+            for pool in buckets where chosen.count < limit {
+                fillDiverseBucket(from: pool, maxPerColo: maxPerColo)
+            }
+        }
+
+        func fillDiverseBucket(from pool: [ProbeResult], maxPerColo: Int) {
             guard !pool.isEmpty, chosen.count < limit else { return }
 
             // Pass 1: unique host + entry /24(/48) + unique exit IP + per-PoP cap
