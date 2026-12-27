@@ -859,13 +859,19 @@ struct WatchdogFailedEndpointTable: Sendable {
             lastFailureAt = [currentID: now]
             candidates = endpoints.filter { $0.id != currentID && $0.matches(preferences) }
         }
-        // Rank candidates by fewest recent failures first (eliminates #1 <-> #2 ping-pong when an
-        // earlier endpoint's cooldown expires), then prefer a different UDP port to bypass per-port QoS,
-        // preserving original cache quality order as tie-breaker.
+        // Rank candidates by:
+        // 1) fewest recent failures (eliminates #1 <-> #2 ping-pong when an earlier cooldown expires),
+        // 2) different /24 (or IPv6 /48) subnet to immediately escape single-subnet ISP throttling,
+        // 3) different UDP port to bypass per-port QoS,
+        // 4) original cache quality order as tie-breaker.
+        let currentSubnet = current.subnetDiversityKey
         return candidates.enumerated().min { lhs, rhs in
             let lFails = failureCounts[lhs.element.id] ?? 0
             let rFails = failureCounts[rhs.element.id] ?? 0
             if lFails != rFails { return lFails < rFails }
+            let lDiffSubnet = lhs.element.subnetDiversityKey != currentSubnet
+            let rDiffSubnet = rhs.element.subnetDiversityKey != currentSubnet
+            if lDiffSubnet != rDiffSubnet { return lDiffSubnet }
             let lDiffPort = lhs.element.port != current.port
             let rDiffPort = rhs.element.port != current.port
             if lDiffPort != rDiffPort { return lDiffPort }

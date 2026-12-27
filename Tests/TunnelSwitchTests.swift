@@ -366,6 +366,19 @@ final class TunnelSwitchTests: XCTestCase {
         XCTAssertEqual(secondPick?.id, ep3.id)
     }
 
+    func testWatchdogFailoverPrefersDifferentSubnetOverSameSubnetDifferentPort() {
+        var table = WatchdogFailedEndpointTable(ttl: 14_400, useExponentialBackoff: true)
+        let current = WARPEndpoint(host: "8.35.211.128", port: 854, kind: .awg)
+        let sameSubnetDiffPort = WARPEndpoint(host: "8.35.211.66", port: 880, kind: .awg)
+        let diffSubnet = WARPEndpoint(host: "8.39.125.119", port: 859, kind: .awg)
+        let pool = [current, sameSubnetDiffPort, diffSubnet]
+        var awgSettings = settings
+        awgSettings.tunnelProtocol = .awg
+
+        let picked = table.selectFailoverCandidate(in: pool, current: current, preferences: awgSettings, now: 100)
+        XCTAssertEqual(picked?.id, diffSubnet.id)
+    }
+
     func testProbeResultPoPCompositeScorePrefersAsianPoPOverEuropeDetour() {
         let epHKG = WARPEndpoint(host: "162.159.192.10", port: 2408, kind: .awg)
         let epAMS = WARPEndpoint(host: "162.159.192.11", port: 2408, kind: .awg)
