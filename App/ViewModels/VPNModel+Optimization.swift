@@ -1664,21 +1664,12 @@ extension VPNModel {
         let wgCount = wgValid ? ((try? caches.load(for: wgSettings.forProtocol(.wg).connectionSettings))?.results.count ?? 0) : 0
         let awgLatency = lowestLatency(for: .awg, family: targetFamily)
         let wgLatency = lowestLatency(for: .wg, family: targetFamily)
-        switch (awgLatency, wgLatency) {
-        case let (a?, w?):
-            let awgComplete = awgCount >= 3
-            let wgComplete = wgCount >= 3
-            if awgComplete != wgComplete {
-                return awgComplete ? .awg : .wg
-            }
-            return w < a ? .wg : .awg
-        case (.some, nil):
-            return .awg
-        case (nil, .some):
-            return .wg
-        case (nil, nil):
-            return .awg
-        }
+        return AutoProtocolAdjudicationPolicy.selectWinner(
+            awgCount: awgCount,
+            awgLatencyMS: awgLatency,
+            wgCount: wgCount,
+            wgLatencyMS: wgLatency
+        )
     }
 
 }

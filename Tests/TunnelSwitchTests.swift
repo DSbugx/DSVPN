@@ -419,4 +419,45 @@ final class TunnelSwitchTests: XCTestCase {
             0
         )
     }
+
+    func testAutoProtocolAdjudicationPrefersAWGUnlessWGLeadsByMargin() {
+        // Close latencies (e.g. AWG 95ms vs WG 80ms, delta 15ms <= 25ms) -> preserve AWG obfuscation
+        XCTAssertEqual(
+            AutoProtocolAdjudicationPolicy.selectWinner(awgCount: 6, awgLatencyMS: 95, wgCount: 6, wgLatencyMS: 80),
+            .awg
+        )
+        // Exact boundary (WG 75ms vs AWG 100ms, delta == 25ms) -> still preserve AWG
+        XCTAssertEqual(
+            AutoProtocolAdjudicationPolicy.selectWinner(awgCount: 6, awgLatencyMS: 100, wgCount: 6, wgLatencyMS: 75),
+            .awg
+        )
+        // WG clearly faster (> 25ms margin: WG 74ms vs AWG 100ms) -> allow WG
+        XCTAssertEqual(
+            AutoProtocolAdjudicationPolicy.selectWinner(awgCount: 6, awgLatencyMS: 100, wgCount: 6, wgLatencyMS: 74),
+            .wg
+        )
+        // Completeness still takes priority over latency
+        XCTAssertEqual(
+            AutoProtocolAdjudicationPolicy.selectWinner(awgCount: 2, awgLatencyMS: 80, wgCount: 6, wgLatencyMS: 120),
+            .wg
+        )
+        XCTAssertEqual(
+            AutoProtocolAdjudicationPolicy.selectWinner(awgCount: 6, awgLatencyMS: 150, wgCount: 2, wgLatencyMS: 70),
+            .awg
+        )
+    }
+
+    func testWatchdogFailedTableCountsDistinctProtocolFailuresForCrossProtocolEscape() {
+        var table = WatchdogFailedEndpointTable(ttl: 600, useExponentialBackoff: true)
+        table.markFailed(["wg:8.39.125.119:864", "awg:8.35.211.128:854"], now: 100)
+        // Only 1 wg failure so far (same current endpoint) -> count is 1
+        XCTAssertEqual(table.recentFailedEndpointCount(for: .wg, including: "wg:8.39.125.119:864", now: 150), 1)
+        // Second distinct wg endpoint failing right now -> count reaches 2 (triggers cross-protocol escape)
+        XCTAssertEqual(table.recentFailedEndpointCount(for: .wg, including: "wg:8.35.211.10:2408", now: 150), 2)
+        // AWG failures are counted independently
+        XCTAssertEqual(table.recentFailedEndpointCount(for: .awg, now: 150), 1)
+        // Read-only cooldown probe prevents mutating WG failure table when AWG pool is cooling down
+        XCTAssertTrue(table.isCoolingDown("awg:8.35.211.128:854", now: 150))
+        XCTAssertFalse(table.isCoolingDown("awg:8.39.125.107:2408", now: 150))
+    }
 }

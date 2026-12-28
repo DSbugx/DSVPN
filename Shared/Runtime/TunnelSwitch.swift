@@ -820,6 +820,28 @@ struct WatchdogFailedEndpointTable: Sendable {
         lastFailureAt[endpointID] = now
     }
 
+    /// Counts distinct endpoints of `protocolKind` that have failed within the active cooldown/TTL window
+    /// (optionally including `currentEndpointID` that is failing right now) to drive `pref=auto`
+    /// cross-protocol escape from plain `wg` to obfuscated `awg`.
+    func recentFailedEndpointCount(
+        for protocolKind: WARPProtocol,
+        including currentEndpointID: String? = nil,
+        now: TimeInterval
+    ) -> Int {
+        let prefix = "\(protocolKind.rawValue):"
+        var ids = Set<String>()
+        for (id, ts) in entries where id.hasPrefix(prefix) && abs(now - ts) < cooldown(for: id) {
+            ids.insert(id)
+        }
+        for (id, ts) in lastFailureAt where id.hasPrefix(prefix) && abs(now - ts) < ttl {
+            ids.insert(id)
+        }
+        if let cur = currentEndpointID, cur.hasPrefix(prefix) {
+            ids.insert(cur)
+        }
+        return ids.count
+    }
+
     mutating func clear(_ endpointID: String) {
         entries.removeValue(forKey: endpointID)
         failureCounts.removeValue(forKey: endpointID)
@@ -830,6 +852,11 @@ struct WatchdogFailedEndpointTable: Sendable {
         entries.removeAll(keepingCapacity: false)
         failureCounts.removeAll(keepingCapacity: false)
         lastFailureAt.removeAll(keepingCapacity: false)
+    }
+
+    func isCoolingDown(_ endpointID: String, now: TimeInterval) -> Bool {
+        guard let ts = entries[endpointID] else { return false }
+        return abs(now - ts) < cooldown(for: endpointID)
     }
 
     func activeIDs(now: TimeInterval, excluding excludedID: String? = nil) -> [String] {
@@ -1989,5 +2016,34 @@ enum CellularInterfaceSelectionPolicy {
             return fallback.index
         }
         return 0
+    }
+}
+
+enum AutoProtocolAdjudicationPolicy {
+    /// Plain WireGuard (`wg`) must beat obfuscated AmneziaWG (`awg`) by strictly more than this
+    /// latency margin (ms) before Auto mode gives up AWG's DPI obfuscation.
+    static let awgLatencyAdvantageMarginMS: Int = 25
+
+    static func selectWinner(
+        awgCount: Int,
+        awgLatencyMS: Int?,
+        wgCount: Int,
+        wgLatencyMS: Int?
+    ) -> WARPProtocol {
+        switch (awgLatencyMS, wgLatencyMS) {
+        case let (a?, w?):
+            let awgComplete = awgCount >= 3
+            let wgComplete = wgCount >= 3
+            if awgComplete != wgComplete {
+                return awgComplete ? .awg : .wg
+            }
+            return (w + awgLatencyAdvantageMarginMS) < a ? .wg : .awg
+        case (.some, nil):
+            return .awg
+        case (nil, .some):
+            return .wg
+        case (nil, nil):
+            return .awg
+        }
     }
 }

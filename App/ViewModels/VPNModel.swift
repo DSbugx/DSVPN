@@ -524,7 +524,17 @@ final class VPNModel {
             }
         }
         if foreground, active, settings.protocolPreference != .glados, !isRunningGLaDOS, selected.kind != settings.tunnelProtocol {
-            beginProtocolSwitch(to: settings.tunnelProtocol, previousSettings: settings.forProtocol(selected.kind), userInitiated: false)
+            if settings.protocolPreference == .auto {
+                settings.tunnelProtocol = selected.kind
+                try? settings.save(root: offlineSettingsRoot)
+                if let activeCache = try? caches.load(for: effectiveSettings.forProtocol(selected.kind).connectionSettings) {
+                    cache = activeCache
+                    apply(activeCache)
+                }
+                startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization)
+            } else {
+                beginProtocolSwitch(to: settings.tunnelProtocol, previousSettings: settings.forProtocol(selected.kind), userInitiated: false)
+            }
         } else { startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization) }
         if foreground && settings.accountMode == .personal {
             Task { [weak self] in await self?.syncPersonalAccountStatusIfNeeded(force: false) }

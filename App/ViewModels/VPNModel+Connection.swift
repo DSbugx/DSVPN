@@ -520,6 +520,16 @@ extension VPNModel {
         runtimeState = state; runningSettings = state.settings
         if state.settings.protocolPreference != .glados {
             selected = state.endpoint
+            if state.settings.protocolPreference == .auto,
+               settings.protocolPreference == .auto,
+               !state.isRunningGLaDOS,
+               settings.tunnelProtocol != state.endpoint.kind {
+                settings.tunnelProtocol = state.endpoint.kind
+                if let activeCache = try? caches.load(for: effectiveSettings.forProtocol(state.endpoint.kind).connectionSettings) {
+                    cache = activeCache
+                    apply(activeCache)
+                }
+            }
         }
         automaticSelection = state.automatic
     }

@@ -2676,13 +2676,57 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         guard !isApplyingSettingsOrSwitching else { return }
         guard let livePolicy = try? loadActivePolicy() else { return }
         let currentID = current.endpoint.id
-        guard let cache = runningCache,
-              let nextEndpoint = watchdogFailedEndpoints.selectFailoverCandidate(
-                  in: cache.results.map(\.endpoint),
-                  current: current.endpoint,
-                  preferences: preferences,
-                  now: now
-              ) else {
+        var targetEndpoint: WARPEndpoint? = nil
+        var targetPreferences = preferences
+        var targetAccount = account
+        var targetCache: NodeCache? = nil
+        var crossProtocolEscapeWGFailedCount: Int? = nil
+
+        // Under pref=auto, if plain WireGuard (`wg`) suffers >= 2 distinct endpoint blackholes within
+        // the failure window, escape to obfuscated `awg` whenever a valid AWG account & cache exist.
+        if preferences.protocolPreference == .auto && current.endpoint.kind == .wg {
+            let wgFailedCount = watchdogFailedEndpoints.recentFailedEndpointCount(
+                for: .wg,
+                including: currentID,
+                now: now
+            )
+            if wgFailedCount >= 2 {
+                let awgPrefs = preferences.forProtocol(.awg)
+                if let awgAccount = try? KeychainAccountStore.forSettings(awgPrefs).load(.awg),
+                   awgAccount.isRegistered,
+                   let awgCache = try? NodeCacheStore().load(for: awgPrefs),
+                   awgCache.canExport(for: awgAccount, family: awgPrefs.addressFamily),
+                   !awgCache.results.isEmpty,
+                   awgCache.results.contains(where: {
+                       $0.endpoint.id != currentID
+                           && $0.endpoint.matches(awgPrefs)
+                           && !watchdogFailedEndpoints.isCoolingDown($0.endpoint.id, now: now)
+                   }),
+                   let awgCandidate = watchdogFailedEndpoints.selectFailoverCandidate(
+                       in: awgCache.results.map(\.endpoint),
+                       current: current.endpoint,
+                       preferences: awgPrefs,
+                       now: now
+                   ) {
+                    targetEndpoint = awgCandidate
+                    targetPreferences = awgPrefs
+                    targetAccount = awgAccount
+                    targetCache = awgCache
+                    crossProtocolEscapeWGFailedCount = wgFailedCount
+                }
+            }
+        }
+
+        if targetEndpoint == nil, let cache = runningCache {
+            targetEndpoint = watchdogFailedEndpoints.selectFailoverCandidate(
+                in: cache.results.map(\.endpoint),
+                current: current.endpoint,
+                preferences: preferences,
+                now: now
+            )
+        }
+
+        guard let nextEndpoint = targetEndpoint else {
             watchdogStallSinceUptime = nil
             watchdogLastTxActivityUptime = 0
             watchdogLastFailoverUptime = now
@@ -2699,9 +2743,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
         watchdogStallSinceUptime = nil
         watchdogLastTxActivityUptime = 0
-        let nextState = current.selecting(nextEndpoint, automatic: current.automatic, requestID: UUID(), settings: preferences)
+        let nextState = current.selecting(nextEndpoint, automatic: current.automatic, requestID: UUID(), settings: targetPreferences)
         let gen = self.lifecycleGeneration
-        commit(nextState, policy: livePolicy, targetAccount: account) { [weak self] result in
+        commit(nextState, policy: livePolicy, targetAccount: targetAccount) { [weak self] result in
             guard let self, self.lifecycleGeneration == gen else { return }
             switch result {
             case .success:
@@ -2711,13 +2755,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 self.watchdogPostWakeGraceUptime = nil
                 self.degradationTracker.recordHandoverOrWake(bootNow: switchNow)
                 self.recordZeroRxFailover(now: switchNow)
+                if let newCache = targetCache, let wgFailed = crossProtocolEscapeWGFailedCount {
+                    self.runningCache = newCache
+                    try? targetPreferences.save()
+                    self.lastSettingsModDate = SplitRuleLogStore.shared.settingsModDate()
+                    Diagnostics.record("in-extension cross-protocol escape \(currentID) -> \(nextEndpoint.id) (wgFailed=\(wgFailed))", process: "tunnel")
+                } else {
+                    Diagnostics.record("in-extension blackhole failover \(currentID) -> \(nextEndpoint.id)", process: "tunnel")
+                }
                 self.postTunnelAlert(
                     key: "failover_switched",
                     title: "节点已自动切换",
                     body: "原节点 \(currentID) 异常，已切换至 \(nextEndpoint.id)",
                     cooldownSeconds: 120
                 )
-                Diagnostics.record("in-extension blackhole failover \(currentID) -> \(nextEndpoint.id)", process: "tunnel")
             case .failure(let error):
                 Diagnostics.record("in-extension blackhole failover failed: \(error.localizedDescription)", process: "tunnel")
                 if (error as? TunnelSwitchFailure)?.restored == false {
