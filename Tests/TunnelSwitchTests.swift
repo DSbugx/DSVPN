@@ -389,4 +389,34 @@ final class TunnelSwitchTests: XCTestCase {
         XCTAssertLessThan(hkg.compositeScoreMs, ams.compositeScoreMs)
         XCTAssertTrue(ProbeResult.isBetter(hkg, ams))
     }
+
+    func testCellularInterfaceSelectionPolicyHandles5GPDPRotationAndOfflineIMS() {
+        // 1) pdp_ip0 present -> always preferred over pdp_ip1/pdp_ip3
+        let withPrimary = [
+            CellularInterfaceCandidate(name: "pdp_ip3", index: 2),
+            CellularInterfaceCandidate(name: "pdp_ip0", index: 3),
+            CellularInterfaceCandidate(name: "pdp_ip1", index: 7),
+        ]
+        XCTAssertEqual(
+            CellularInterfaceSelectionPolicy.selectFromNWPath(cellularInterfaces: withPrimary, pathSatisfied: true),
+            3
+        )
+
+        // 2) Real-device 5G PDP rotation (pdp_ip0 absent, satisfied NWPath lists pdp_ip3#2 first) -> selects pdp_ip3#2
+        let rotated5G = [
+            CellularInterfaceCandidate(name: "pdp_ip3", index: 2),
+            CellularInterfaceCandidate(name: "pdp_ip2", index: 4),
+            CellularInterfaceCandidate(name: "pdp_ip1", index: 7),
+        ]
+        XCTAssertEqual(
+            CellularInterfaceSelectionPolicy.selectFromNWPath(cellularInterfaces: rotated5G, pathSatisfied: true),
+            2
+        )
+
+        // 3) Offline lingering VoLTE/IMS (pathSatisfied == false, pdp_ip0 absent) -> returns 0 (never false-positive)
+        XCTAssertEqual(
+            CellularInterfaceSelectionPolicy.selectFromNWPath(cellularInterfaces: rotated5G, pathSatisfied: false),
+            0
+        )
+    }
 }

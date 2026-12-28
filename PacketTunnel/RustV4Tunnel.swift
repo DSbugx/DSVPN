@@ -196,9 +196,14 @@ final class RustV4Tunnel: @unchecked Sendable {
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let wifiIdx = UInt32(clamping: max(0, path.availableInterfaces.first(where: { $0.type == .wifi })?.index ?? 0))
-            let rawCellIdx = UInt32(clamping: max(0, (path.availableInterfaces.first(where: { $0.type == .cellular && $0.name == "pdp_ip0" })
-                ?? path.availableInterfaces.first(where: { $0.type == .cellular && !$0.name.hasPrefix("pdp_ip") }))?.index ?? 0))
-            let cellIdx = rawCellIdx > 0 ? rawCellIdx : (Self.activeCellularInterfaceIndex() ?? 0)
+            let cellularCandidates = path.availableInterfaces
+                .filter { $0.type == .cellular }
+                .map { CellularInterfaceCandidate(name: $0.name, index: UInt32(clamping: max(0, $0.index))) }
+            let rawCellIdx = CellularInterfaceSelectionPolicy.selectFromNWPath(
+                cellularInterfaces: cellularCandidates,
+                pathSatisfied: path.status == .satisfied
+            )
+            let cellIdx = rawCellIdx > 0 ? rawCellIdx : (Self.activeCellularInterfaceIndex(allowNonPrimaryFallback: path.status == .satisfied) ?? 0)
             let otherIdx = UInt32(clamping: max(0, (path.availableInterfaces.first(where: { $0.type == .wiredEthernet })
                 ?? path.availableInterfaces.first(where: {
                     $0.type != .loopback && $0.type != .wifi && $0.type != .cellular
@@ -1396,9 +1401,10 @@ final class RustV4Tunnel: @unchecked Sendable {
 
     private struct PhysicalInterfaceSnapshot {
         var hasWifiOrWired: Bool = false
-        var hasCellular: Bool = false
+        var hasPrimaryCellular: Bool = false
         var wifiOrWiredIndex: UInt32? = nil
-        var cellularPreferred: UInt32? = nil
+        var cellularPrimaryPreferred: UInt32? = nil
+        var cellularFallbackPreferred: UInt32? = nil
         var cellularAll: Set<UInt32> = []
     }
 
@@ -1421,8 +1427,11 @@ final class RustV4Tunnel: @unchecked Sendable {
         }
     }
 
-    /// Single-pass `getifaddrs()` scan collecting active Wi-Fi/wired (`en*`) and primary cellular (`pdp_ip0`)
+    /// Single-pass `getifaddrs()` scan collecting active Wi-Fi/wired (`en*`) and cellular (`pdp_ip*`)
     /// routable interfaces without per-address `[UInt8]` heap allocations.
+    /// `pdp_ip0` is tracked separately as primary cellular so offline lingering IMS/VoLTE `pdp_ip1+`
+    /// contexts never trigger false-positive reachability, while satisfied `NWPath` PDP rotations
+    /// (e.g. `pdp_ip3#2` when `pdp_ip0` is absent) remain valid in `cellularAll` / `cellularFallbackPreferred`.
     private static func scanPhysicalInterfaces() -> PhysicalInterfaceSnapshot {
         var snap = PhysicalInterfaceSnapshot()
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
@@ -1434,8 +1443,8 @@ final class RustV4Tunnel: @unchecked Sendable {
         var enIPv4Candidate: UInt32?
         var enIPv6Candidate: UInt32?
         var pdp0Candidate: UInt32?
-        var cellIPv4Candidate: UInt32?
-        var cellIPv6Candidate: UInt32?
+        var cellFallbackV4Candidate: UInt32?
+        var cellFallbackV6Candidate: UInt32?
 
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let cur = ptr {
@@ -1446,7 +1455,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                let namePtr = cur.pointee.ifa_name,
                let addrPtr = cur.pointee.ifa_addr {
                 let name = String(cString: namePtr)
-                let isCellularIf = name == "pdp_ip0"
+                let isCellularIf = name.hasPrefix("pdp_ip")
                 let isWifiOrWiredIf = name.hasPrefix("en")
                 if isCellularIf || isWifiOrWiredIf {
                     let family = Int32(addrPtr.pointee.sa_family)
@@ -1483,15 +1492,21 @@ final class RustV4Tunnel: @unchecked Sendable {
                                 }
                             }
                         } else if isCellularIf {
-                            snap.hasCellular = true
                             if idx > 0 {
                                 snap.cellularAll.insert(idx)
-                                if isV4Routable {
-                                    pdp0Candidate = idx
-                                    cellIPv4Candidate = cellIPv4Candidate ?? idx
+                                if name == "pdp_ip0" {
+                                    snap.hasPrimaryCellular = true
+                                    if isV4Routable {
+                                        pdp0Candidate = idx
+                                    } else {
+                                        pdp0Candidate = pdp0Candidate ?? idx
+                                    }
                                 } else {
-                                    pdp0Candidate = pdp0Candidate ?? idx
-                                    cellIPv6Candidate = cellIPv6Candidate ?? idx
+                                    if isV4Routable {
+                                        cellFallbackV4Candidate = cellFallbackV4Candidate ?? idx
+                                    } else {
+                                        cellFallbackV6Candidate = cellFallbackV6Candidate ?? idx
+                                    }
                                 }
                             }
                         }
@@ -1501,13 +1516,14 @@ final class RustV4Tunnel: @unchecked Sendable {
             ptr = cur.pointee.ifa_next
         }
         snap.wifiOrWiredIndex = en0Candidate ?? enIPv4Candidate ?? enIPv6Candidate
-        snap.cellularPreferred = pdp0Candidate ?? cellIPv4Candidate ?? cellIPv6Candidate
+        snap.cellularPrimaryPreferred = pdp0Candidate
+        snap.cellularFallbackPreferred = cellFallbackV4Candidate ?? cellFallbackV6Candidate
         return snap
     }
 
     private static func activePhysicalAddressState() -> (hasWifiOrWired: Bool, hasCellular: Bool) {
         let snap = scanPhysicalInterfaces()
-        return (snap.hasWifiOrWired, snap.hasCellular)
+        return (snap.hasWifiOrWired, snap.hasPrimaryCellular)
     }
 
     private func currentDispatchedIfIndex() -> UInt32 {
@@ -1530,19 +1546,23 @@ final class RustV4Tunnel: @unchecked Sendable {
         let cellIdx = cachedCellularIfIndex
         let otherIdx = cachedOtherIfIndex
         let activeIdx = monitorActiveIfIndex
+        let monSat = monitorPathSatisfied
         let monExpensive = monitorIsExpensive
         let monUsesWifi = monitorUsesWifi
         let monUsesCell = monitorUsesCellular
         lock.unlock()
-        let providerExpensive: Bool? = (provider?.defaultPath?.status == .satisfied) ? provider?.defaultPath?.isExpensive : nil
+        let providerSatisfied = (provider?.defaultPath?.status == .satisfied)
+        let providerExpensive: Bool? = providerSatisfied ? provider?.defaultPath?.isExpensive : nil
         let expensive = isExpensive ?? providerExpensive ?? physicalNetworkStatus().isExpensive
+        let allowCellFallback = monSat || providerSatisfied
         let ifaces = Self.scanPhysicalInterfaces()
         if expensive {
             if monExpensive && monUsesWifi && !monUsesCell && wifiIdx > 0 && ifaces.wifiOrWiredIndex != nil {
                 return wifiIdx
             }
             if cellIdx > 0 && ifaces.cellularAll.contains(cellIdx) { return cellIdx }
-            if let preferred = ifaces.cellularPreferred { return preferred }
+            if let primary = ifaces.cellularPrimaryPreferred { return primary }
+            if allowCellFallback, let fallback = ifaces.cellularFallbackPreferred { return fallback }
             if activeIdx > 0 && activeIdx != cellIdx { return activeIdx }
             return 0
         } else {
@@ -1552,7 +1572,8 @@ final class RustV4Tunnel: @unchecked Sendable {
             if let liveWifiOrWired { return liveWifiOrWired }
             if otherIdx > 0 && otherIdx != cellIdx { return otherIdx }
             if cellIdx > 0 && ifaces.cellularAll.contains(cellIdx) { return cellIdx }
-            if let preferred = ifaces.cellularPreferred { return preferred }
+            if let primary = ifaces.cellularPrimaryPreferred { return primary }
+            if allowCellFallback, let fallback = ifaces.cellularFallbackPreferred { return fallback }
             return 0
         }
     }
@@ -1563,11 +1584,14 @@ final class RustV4Tunnel: @unchecked Sendable {
 
     private static func liveCellularInterfaces() -> (preferred: UInt32?, all: Set<UInt32>) {
         let snap = scanPhysicalInterfaces()
-        return (snap.cellularPreferred, snap.cellularAll)
+        return (snap.cellularPrimaryPreferred ?? snap.cellularFallbackPreferred, snap.cellularAll)
     }
 
-    private static func activeCellularInterfaceIndex() -> UInt32? {
-        scanPhysicalInterfaces().cellularPreferred
+    private static func activeCellularInterfaceIndex(allowNonPrimaryFallback: Bool = false) -> UInt32? {
+        let snap = scanPhysicalInterfaces()
+        return allowNonPrimaryFallback
+            ? (snap.cellularPrimaryPreferred ?? snap.cellularFallbackPreferred)
+            : snap.cellularPrimaryPreferred
     }
 
     private func buildConfigJSON(endpoint: WARPEndpoint, account: WARPAccount, preferences overridePreferences: UserSettings? = nil) throws -> String {

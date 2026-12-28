@@ -1960,3 +1960,34 @@ struct NodeDegradationTracker: Equatable, Sendable {
         }
     }
 }
+
+struct CellularInterfaceCandidate: Equatable, Sendable {
+    let name: String
+    let index: UInt32
+}
+
+enum CellularInterfaceSelectionPolicy {
+    /// Selects the primary cellular interface index from `NWPath.availableInterfaces` cellular entries.
+    /// Priority:
+    /// 1. `pdp_ip0` (primary cellular data PDP context).
+    /// 2. Any non-`pdp_ip` cellular interface name.
+    /// 3. Only when `pathSatisfied == true` (iOS confirms an active internet route), the first `pdp_ip*`
+    ///    entry in `NWPath` order (e.g. `pdp_ip3#2` during Dual-SIM/eSIM or 5G carrier PDP rotation).
+    /// When `pathSatisfied == false`, auxiliary `pdp_ip1+` contexts (VoLTE/IMS) are not selected.
+    static func selectFromNWPath(
+        cellularInterfaces: [CellularInterfaceCandidate],
+        pathSatisfied: Bool
+    ) -> UInt32 {
+        let valid = cellularInterfaces.filter { $0.index > 0 }
+        if let pdp0 = valid.first(where: { $0.name == "pdp_ip0" }) {
+            return pdp0.index
+        }
+        if let nonPdp = valid.first(where: { !$0.name.hasPrefix("pdp_ip") }) {
+            return nonPdp.index
+        }
+        if pathSatisfied, let fallback = valid.first {
+            return fallback.index
+        }
+        return 0
+    }
+}

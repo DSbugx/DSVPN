@@ -594,6 +594,20 @@ pub(crate) fn invalidate_nat64_cache() {
 
 pub(crate) static ACTIVE_PHYSICAL_IF_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+fn should_skip_if_for_ipv6_probe(name: &str, active_if: u32) -> bool {
+    name.starts_with("lo")
+        || name.starts_with("utun")
+        || name.starts_with("ipsec")
+        || name.starts_with("awdl")
+        || name.starts_with("llw")
+        || name.starts_with("anpi")
+        || name.starts_with("bridge")
+        || name.starts_with("gif")
+        || name.starts_with("stf")
+        || name.starts_with("ap")
+        || (active_if == 0 && name.starts_with("pdp_ip") && name != "pdp_ip0")
+}
+
 fn probe_physical_network_is_ipv6_only() -> bool {
     let active_if = ACTIVE_PHYSICAL_IF_INDEX.load(Ordering::Relaxed);
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -617,18 +631,7 @@ fn probe_physical_network_is_ipv6_only() -> bool {
             }
         }
         let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        if name.starts_with("lo")
-            || name.starts_with("utun")
-            || name.starts_with("ipsec")
-            || name.starts_with("awdl")
-            || name.starts_with("llw")
-            || name.starts_with("anpi")
-            || name.starts_with("bridge")
-            || name.starts_with("gif")
-            || name.starts_with("stf")
-            || name.starts_with("ap")
-            || (name.starts_with("pdp_ip") && name != "pdp_ip0")
-        {
+        if should_skip_if_for_ipv6_probe(&name, active_if) {
             continue;
         }
         let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
@@ -650,17 +653,79 @@ fn probe_physical_network_is_ipv6_only() -> bool {
     !has_phys_v4 && has_phys_v6
 }
 
-/// Scans `getifaddrs` for a live physical internet interface (`en*` or primary `pdp_ip0`, never
-/// auxiliary IMS/VoLTE `pdp_ip1+`, `utun*`, or `lo*`) that is UP+RUNNING with a routable IPv4 or
-/// global IPv6 address, excluding `exclude_if`.
+/// Zero-allocation priority selector for physical internet interfaces discovered via `getifaddrs`:
+/// `en0` > other `en*` > `pdp_ip0` > explicitly active `pdp_ip*` > IPv4-routable `pdp_ip*` > IPv6-routable `pdp_ip*`.
+struct PhysicalIfSelector {
+    exclude_if: u32,
+    active_if: u32,
+    en0_idx: Option<u32>,
+    en_other_idx: Option<u32>,
+    pdp0_idx: Option<u32>,
+    pdp_active_idx: Option<u32>,
+    pdp_other_v4_idx: Option<u32>,
+    pdp_other_v6_idx: Option<u32>,
+}
+
+impl PhysicalIfSelector {
+    fn new(exclude_if: u32, active_if: u32) -> Self {
+        Self {
+            exclude_if,
+            active_if,
+            en0_idx: None,
+            en_other_idx: None,
+            pdp0_idx: None,
+            pdp_active_idx: None,
+            pdp_other_v4_idx: None,
+            pdp_other_v6_idx: None,
+        }
+    }
+
+    fn observe(&mut self, name: &str, idx: u32, is_v4: bool) {
+        if idx == 0 || idx == self.exclude_if {
+            return;
+        }
+        let is_en = name.starts_with("en");
+        let is_pdp = name.starts_with("pdp_ip");
+        if !is_en && !is_pdp {
+            return;
+        }
+        if name == "en0" {
+            self.en0_idx = Some(idx);
+        } else if is_en && self.en_other_idx.is_none() {
+            self.en_other_idx = Some(idx);
+        } else if name == "pdp_ip0" {
+            self.pdp0_idx = Some(idx);
+        } else if is_pdp {
+            if self.active_if > 0 && idx == self.active_if {
+                self.pdp_active_idx = Some(idx);
+            } else if is_v4 && self.pdp_other_v4_idx.is_none() {
+                self.pdp_other_v4_idx = Some(idx);
+            } else if !is_v4 && self.pdp_other_v6_idx.is_none() {
+                self.pdp_other_v6_idx = Some(idx);
+            }
+        }
+    }
+
+    fn finish(self) -> Option<u32> {
+        self.en0_idx
+            .or(self.en_other_idx)
+            .or(self.pdp0_idx)
+            .or(self.pdp_active_idx)
+            .or(self.pdp_other_v4_idx)
+            .or(self.pdp_other_v6_idx)
+    }
+}
+
+/// Scans `getifaddrs` for a live physical internet interface (`en*`, primary `pdp_ip0`, or
+/// rotated cellular `pdp_ip1+` fallback when `pdp_ip0` is absent/excluded; never `utun*` or `lo*`)
+/// that is UP+RUNNING with a routable IPv4 or global IPv6 address, excluding `exclude_if`.
 pub(crate) fn detect_live_physical_if_index(exclude_if: u32) -> Option<u32> {
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
         return None;
     }
-    let mut en0_idx: Option<u32> = None;
-    let mut en_other_idx: Option<u32> = None;
-    let mut pdp0_idx: Option<u32> = None;
+    let active_if = ACTIVE_PHYSICAL_IF_INDEX.load(Ordering::Relaxed);
+    let mut selector = PhysicalIfSelector::new(exclude_if, active_if);
     let mut cur = ifap;
     while !cur.is_null() {
         let ifa = unsafe { &*cur };
@@ -674,40 +739,29 @@ pub(crate) fn detect_live_physical_if_index(exclude_if: u32) -> Option<u32> {
             continue;
         }
         let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        let is_en = name.starts_with("en");
-        let is_pdp0 = name == "pdp_ip0";
-        if !is_en && !is_pdp0 {
+        if !name.starts_with("en") && !name.starts_with("pdp_ip") {
             continue;
         }
         let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
-        let routable = if family == libc::AF_INET {
+        let (routable, is_v4) = if family == libc::AF_INET {
             let sin = unsafe { std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in) };
             let ip4 = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
-            !ip4.is_loopback() && !ip4.is_link_local() && !ip4.is_unspecified()
+            (!ip4.is_loopback() && !ip4.is_link_local() && !ip4.is_unspecified(), true)
         } else if family == libc::AF_INET6 {
             let sin6 = unsafe { std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in6) };
             let ip6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-            (ip6.segments()[0] & 0xe000) == 0x2000
+            ((ip6.segments()[0] & 0xe000) == 0x2000, false)
         } else {
-            false
+            (false, false)
         };
         if !routable {
             continue;
         }
         let idx = unsafe { libc::if_nametoindex(ifa.ifa_name) };
-        if idx == 0 || idx == exclude_if {
-            continue;
-        }
-        if name == "en0" {
-            en0_idx = Some(idx);
-        } else if is_en && en_other_idx.is_none() {
-            en_other_idx = Some(idx);
-        } else if is_pdp0 {
-            pdp0_idx = Some(idx);
-        }
+        selector.observe(&name, idx, is_v4);
     }
     unsafe { libc::freeifaddrs(ifap) };
-    en0_idx.or(en_other_idx).or(pdp0_idx)
+    selector.finish()
 }
 
 /// Returns cached IPv6-only 5G/NAT64 detection, probing `getifaddrs` only when invalidated
@@ -8047,5 +8101,40 @@ mod tests {
             let both_none = race_two_options(async { None }, async { None }).await;
             assert_eq!(both_none, None);
         });
+    }
+
+    #[test]
+    fn physical_if_selector_prefers_en0_and_pdp0_and_falls_back_to_rotated_pdp() {
+        // 1) pdp_ip0 present -> always preferred over pdp_ip1/pdp_ip3
+        let mut s1 = PhysicalIfSelector::new(0, 0);
+        s1.observe("pdp_ip3", 2, true);
+        s1.observe("pdp_ip0", 3, true);
+        s1.observe("pdp_ip1", 7, true);
+        assert_eq!(s1.finish(), Some(3));
+
+        // 2) pdp_ip0 absent or excluded (5G PDP rotation: pdp_ip3#2, pdp_ip2#4, pdp_ip1#7) -> picks pdp_ip3#2
+        let mut s2 = PhysicalIfSelector::new(3, 0);
+        s2.observe("pdp_ip3", 2, true);
+        s2.observe("pdp_ip2", 4, false);
+        s2.observe("pdp_ip1", 7, true);
+        assert_eq!(s2.finish(), Some(2));
+
+        // 3) Explicitly active rotated pdp_ip* takes precedence over other non-pdp0 cellular interfaces
+        let mut s3 = PhysicalIfSelector::new(3, 4);
+        s3.observe("pdp_ip3", 2, true);
+        s3.observe("pdp_ip2", 4, false);
+        assert_eq!(s3.finish(), Some(4));
+
+        // 4) en0 still outranks all cellular interfaces
+        let mut s4 = PhysicalIfSelector::new(0, 2);
+        s4.observe("pdp_ip3", 2, true);
+        s4.observe("en0", 11, true);
+        assert_eq!(s4.finish(), Some(11));
+
+        // 5) IPv6-only probe respects explicit active_if on rotated pdp_ip3 while skipping auxiliary pdp_ip1 when active_if == 0
+        assert!(!should_skip_if_for_ipv6_probe("pdp_ip3", 2));
+        assert!(should_skip_if_for_ipv6_probe("pdp_ip1", 0));
+        assert!(!should_skip_if_for_ipv6_probe("pdp_ip0", 0));
+        assert!(should_skip_if_for_ipv6_probe("utun4", 2));
     }
 }
